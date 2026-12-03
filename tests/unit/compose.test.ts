@@ -161,6 +161,78 @@ describe('apply', () => {
   })
 })
 
+describe('right-to-left languages', () => {
+  const dirOf = (html: string, id: string) => {
+    for (const element of walk(parseDocument(html)))
+      if (attr(element, 'data-doop-id') === id) return attr(element, 'dir')
+    return undefined
+  }
+
+  it('gives a translated element the direction of a language that runs the other way from the source', () => {
+    const composed = apply(HERO, data({ title0: { ar: 'مرحبا <b>بالعالم</b>' } }, { frame: 'ar' }))
+    expect(dirOf(composed, 'title0')).toBe('rtl')
+    expect(composed).toContain('data-l10n-was-dir=""')
+    expect(strip(composed)).toBe(HERO)
+    /* a language that runs the same way as the source leaves `dir` alone */
+    expect(dirOf(apply(HERO, data({ title0: { fr: 'Bonjour' } })), 'title0')).toBeUndefined()
+  })
+
+  it('reads the direction from a script subtag first', () => {
+    const d = data({ title0: { 'az-Arab': 'سلام', 'ku-Latn': 'Silav' } }, { frame: 'az-Arab' })
+    expect(dirOf(apply(HERO, d), 'title0')).toBe('rtl')
+    expect(dirOf(apply(HERO, { ...d, frame: 'ku-Latn' }), 'title0')).toBeUndefined()
+  })
+
+  it('replaces an element’s own dir in place and puts it back exactly', () => {
+    const cases = [
+      page('<p data-doop-id="aaaaaa" dir=ltr class="x">Hello</p>'),
+      page("<p data-doop-id='aaaaaa' DIR='auto' lang=en-GB>Colour</p>"),
+      page('<p\n  dir="ltr"\r\n  data-doop-id="aaaaaa">Line\r\nbreaks</p>'),
+    ]
+    for (const html of cases) {
+      const composed = apply(html, data({ aaaaaa: { he: 'שלום' } }, { frame: 'he' }))
+      expect(dirOf(composed, 'aaaaaa')).toBe('rtl')
+      expect(strip(composed)).toBe(html)
+      expect(apply(composed, data({ aaaaaa: { he: 'שלום' } }, { frame: 'he' }))).toBe(composed)
+    }
+  })
+
+  it('gives left-to-right text in a right-to-left design its own direction', () => {
+    const html = page('<p data-doop-id="aaaaaa" dir="rtl">مرحبا</p><p data-doop-id="bbbbbb">شكرا</p>')
+    const d: ComposeData = {
+      source: 'ar',
+      frame: 'en',
+      layers: { bbbbbb: 'fa' },
+      strings: {
+        aaaaaa: { en: { html: 'Hello', hash: contentHash('Hello') } },
+        bbbbbb: { fa: { html: 'سپاس', hash: contentHash('سپاس') } },
+      },
+    }
+    const composed = apply(html, d)
+    expect(dirOf(composed, 'aaaaaa')).toBe('ltr')
+    /* Persian runs the same way as Arabic: no `dir` of the package's */
+    expect(dirOf(composed, 'bbbbbb')).toBeUndefined()
+    expect(strip(composed)).toBe(html)
+  })
+
+  it('keeps a dir given to the element while it showed a language the package set none for', () => {
+    const html = page('<p data-doop-id="aaaaaa">Hello</p>')
+    const composed = apply(html, data({ aaaaaa: { fr: 'Bonjour' } }))
+    const edited = composed.replace('<p ', '<p dir="ltr" ')
+    expect(strip(edited)).toBe(page('<p dir="ltr" data-doop-id="aaaaaa">Hello</p>'))
+  })
+
+  it('restores the source from a right-to-left document the browser serialized again', () => {
+    const html = page('<p data-doop-id="aaaaaa" dir="ltr" class="a">Hello</p>')
+    const composed = apply(html, data({ aaaaaa: { ar: 'مرحبا' } }, { frame: 'ar' }))
+    expect(composed).toContain('data-l10n-was-dir="dir=&quot;ltr&quot;"')
+    const reserialized = page(
+      '<p data-doop-id="aaaaaa" dir="rtl" class="a" style="color: red" data-l10n-lang="ar" data-l10n-hash="00000000" data-l10n-src="Hello" lang="ar" data-l10n-was-dir="dir=&quot;ltr&quot;">مرحبا</p>',
+    )
+    expect(strip(reserialized)).toBe(page('<p data-doop-id="aaaaaa" dir="ltr" class="a" style="color: red">Hello</p>'))
+  })
+})
+
 describe('strip', () => {
   it('leaves a document without marks as it is', () => {
     for (const html of [HERO, '<p>fragment', '', 'not html at all <<<', page('<p data-l10n="x">near miss</p>')])

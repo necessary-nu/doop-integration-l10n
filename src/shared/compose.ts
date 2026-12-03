@@ -1,3 +1,4 @@
+import { direction, type Direction } from './direction.ts'
 import type { ComposeData } from './model.ts'
 import {
   ELEMENT_ID,
@@ -25,7 +26,10 @@ import {
  *  - `lang`: that language, replacing the element's own `lang` attribute in place when it had one;
  *  - `data-l10n-src`: its source content, exactly as it was;
  *  - `data-l10n-was-lang`: the source text of its own `lang` attribute, when it had one;
- *  - `data-l10n-hash`: the hash of the translation, so the browser can tell a person's edit of it (`editedUnits`).
+ *  - `data-l10n-hash`: the hash of the translation, so the browser can tell a person's edit of it (`editedUnits`);
+ *  - `dir`: only when the language shown runs the other way from the source (`direction`), replacing the element's
+ *    own `dir` in place when it had one; `data-l10n-was-dir` then holds that attribute's source text, or nothing
+ *    when the element had none, and its presence is what tells `strip` the `dir` is the package's.
  *
  * So `strip` needs nothing from outside the document, and a client that cannot compose and sends back what it was
  * sent stores the source. Inside the browser the document goes through the DOM and comes back serialized: the marks
@@ -37,7 +41,8 @@ const LANG = `${MARK_PREFIX}lang`
 const SRC = `${MARK_PREFIX}src`
 const WAS_LANG = `${MARK_PREFIX}was-lang`
 const HASH = `${MARK_PREFIX}hash`
-const OWN_MARKS = [LANG, SRC, WAS_LANG, HASH] as const
+const WAS_DIR = `${MARK_PREFIX}was-dir`
+const OWN_MARKS = [LANG, SRC, WAS_LANG, HASH, WAS_DIR] as const
 
 /** One element to translate: where it is, and what goes in. */
 interface Swap {
@@ -45,6 +50,8 @@ interface Swap {
   language: string
   html: string
   hash: string
+  /** the direction to give the element: the language's, when it runs the other way from the source's */
+  dir?: Direction
 }
 
 /** The elements `data` translates in this (unmarked) document: outermost first, never one inside another that is
@@ -60,7 +67,14 @@ function swapsIn(root: ParentNode, data: ComposeData): Swap[] {
     const language = (id !== undefined ? data.layers[id] : undefined) ?? next.language
     const translation = id !== undefined && language !== data.source ? data.strings[id]?.[language] : undefined
     if (translation && holdsContent(next.element)) {
-      swaps.push({ element: next.element, language, html: translation.html, hash: translation.hash })
+      const dir = direction(language)
+      swaps.push({
+        element: next.element,
+        language,
+        html: translation.html,
+        hash: translation.hash,
+        ...(dir !== direction(data.source) ? { dir } : {}),
+      })
       continue
     }
     for (const child of elementChildren(next.element).reverse()) stack.push({ element: child, language })
@@ -76,20 +90,34 @@ function withSwaps(source: string, swaps: readonly Swap[]): string {
     const startTag = location.startTag!
     const content = contentRange(swap.element)!
     const nameEnd = startTag.startOffset + 1 + swap.element.tagName.length
-    const ownLang = location.attrs?.lang
+    const textOf = (at: { startOffset: number; endOffset: number }) => source.slice(at.startOffset, at.endOffset)
+    /* the element's own `lang` (and `dir`) are replaced where they stand, back to front */
+    const replaced: Array<{ start: number; end: number; text: string }> = []
     let marks = ` ${LANG}="${escapeAttribute(swap.language)}" ${HASH}="${swap.hash}" ${SRC}="${escapeAttribute(source.slice(content.start, content.end))}"`
-    let rest = source.slice(nameEnd, startTag.endOffset)
+    const ownLang = location.attrs?.lang
     if (ownLang) {
-      marks += ` ${WAS_LANG}="${escapeAttribute(source.slice(ownLang.startOffset, ownLang.endOffset))}"`
-      const from = ownLang.startOffset - nameEnd
-      rest = rest.slice(0, from) + `lang="${escapeAttribute(swap.language)}"` + rest.slice(ownLang.endOffset - nameEnd)
+      marks += ` ${WAS_LANG}="${escapeAttribute(textOf(ownLang))}"`
+      replaced.push({ ...offsets(ownLang), text: `lang="${escapeAttribute(swap.language)}"` })
     } else {
       marks += ` lang="${escapeAttribute(swap.language)}"`
     }
+    if (swap.dir) {
+      const ownDir = location.attrs?.dir
+      marks += ` ${WAS_DIR}="${ownDir ? escapeAttribute(textOf(ownDir)) : ''}"`
+      if (ownDir) replaced.push({ ...offsets(ownDir), text: `dir="${swap.dir}"` })
+      else marks += ` dir="${swap.dir}"`
+    }
+    let rest = source.slice(nameEnd, startTag.endOffset)
+    for (const edit of replaced.sort((a, b) => b.start - a.start))
+      rest = rest.slice(0, edit.start - nameEnd) + edit.text + rest.slice(edit.end - nameEnd)
     const open = source.slice(startTag.startOffset, nameEnd) + marks + rest
     html = html.slice(0, startTag.startOffset) + open + swap.html + html.slice(content.end)
   }
   return html
+}
+
+function offsets(at: { startOffset: number; endOffset: number }): { start: number; end: number } {
+  return { start: at.startOffset, end: at.endOffset }
 }
 
 function startOf(element: Element): number {
@@ -128,17 +156,22 @@ function marked(root: ParentNode): Element[] {
   return found
 }
 
-/** One element's start tag without the marks, its own `lang` put back, and its source content in place of what it
- *  holds. Anything else about the tag (a style edited while it showed a translation) stays. */
+/** One element's start tag without the marks, its own `lang` (and `dir`, when the package set one) put back, and
+ *  its source content in place of what it holds. Anything else about the tag (a style edited while it showed a
+ *  translation) stays. */
 function unmarked(html: string, element: Element): { start: number; end: number; text: string } {
   const location = element.sourceCodeLocation!
   const startTag = location.startTag!
   const edits: Array<{ start: number; end: number; text: string }> = []
-  const was = attr(element, WAS_LANG)
-  for (const name of [...OWN_MARKS, 'lang']) {
+  const wasLang = attr(element, WAS_LANG)
+  const wasDir = attr(element, WAS_DIR)
+  for (const name of [...OWN_MARKS, 'lang', 'dir']) {
     const at = location.attrs?.[name]
     if (!at) continue
-    if (name === 'lang' && was !== undefined) {
+    /* a `dir` the package did not set is the element's own */
+    if (name === 'dir' && wasDir === undefined) continue
+    const was = name === 'lang' ? wasLang : name === 'dir' ? wasDir : undefined
+    if (was) {
       edits.push({ start: at.startOffset, end: at.endOffset, text: was })
       continue
     }
