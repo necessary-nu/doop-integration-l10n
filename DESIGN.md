@@ -28,7 +28,7 @@ src/server.ts          server.js: the IntegrationFactory
 src/server/            data.ts (cache and reads), service.ts (every write), routes.ts, mcp.ts
 src/client.tsx         client.js: the ClientIntegration
 src/client/            store.ts (room store), api.ts (routes), edits.ts (undoable writes, edit capture),
-                       hooks.ts, i18n.ts (English, Portuguese), status.ts, elements.ts, overflow.ts, ui/ (the slots)
+                       hooks.ts, i18n.ts (English, Portuguese), status.ts, overflow.ts, ui/ (the slots)
 src/client.css         client.css: the controls' layout on Doop's design tokens
 migrations/            drizzle-kit output (`bun run migrations` after changing src/tables.ts)
 tests/unit/            vitest: the shared logic, the client store, the edit capture (Doop's client API mocked)
@@ -278,9 +278,11 @@ the languages and what the page shows, and the controls that would change it are
   edited unit (`editedUnits`) is `PUT /strings` as that language's string. `strip` runs more than once per save, so
   an edit whose content is the stored string or on its way there is not sent again; saves of one string queue one
   behind another. Each landed save is a `recordIntegration` step whose undo writes back the previous string and redo
-  the new one; saves of the same string within 1.5 s join that step (a typing run, as Doop coalesces its own). A
-  refused save (inline data, markup that does not fit) is a toast, and the frame is composed again with the stored
-  string. Then `strip` puts the source back.
+  the new one, named as a run by `coalesce: { integration: 'l10n', key: '<frame>/<element>/<language>' }`, so Doop
+  makes a typing run one step, undone back to before it. A refused save (inline data, markup that does not fit) is a
+  toast, and the frame is composed again with the stored string. Then `strip` puts the source back, keeping any
+  attribute it did not add; with nothing else changed, the stripped document is the stored source and Doop saves no
+  frame (no version, the sign-off stands).
 - **Undo**: every write the controls make is one `recordIntegration` step: a string set or cleared, a flip (a page's
   restores each frame's flip and its layers'), a unit made or removed (removing puts its strings back on undo), the
   languages.
@@ -290,18 +292,20 @@ the languages and what the page shows, and the controls that would change it are
   all text translatable" (`POST /units/text` per frame, one undo step); the element menu "Make translatable" (by the
   element's id when it wears one, else its selector), and on a unit "Show this layer in ▸" (as the frame, the source,
   a target) and "Stop translating".
-- **Element section** (`ui/ElementSection.tsx`): the picked layer's unit: its source, and a field per target
+- **Element section** (`ui/ElementSection.tsx`): the picked layer's unit (by the slot's `elementId`): its source,
+  and a field per target
   language (saved on blur or ⌘↩, an empty field deletes, Esc puts it back) with its state: missing, outdated,
   overflowing (while the frame shows that language). A layer that is not a unit offers "Make translatable".
 - **Strings tab** (`layersTab`, `ui/StringsTab.tsx`): the source language (a pick of a target swaps them), the targets
   (add by tag, remove), the units of the page in view grouped by frame, each with its text in the language picked
   and a dot per target (done, missing, outdated), and Export JSON / Export XLIFF (a download, named as the server
-  names it) / Import… (a JSON or XLIFF file).
-- **Layers badges** (`ui/LayerBadge.tsx`): a dot on a frame's row and on a unit's row with a translation missing
-  (ring) or outdated (filled).
+  names it, fetched through `canvasIntegrationFetchResponse`) / Import… (a JSON or XLIFF file). Its label is
+  `() => tr('stringsTab')`, so it follows the interface language.
+- **Layers badges** (`ui/LayerBadge.tsx`): a dot on a frame's row and on a unit's row (by the slot's `elementId`)
+  with a translation missing (ring) or outdated (filled).
 - **Markers** (`ui/markers.tsx`): on a frame showing a language, a chip on each unit whose translation overflows its
-  box (`measureOverflow`, asked 150 ms, 600 ms and 1.5 s after the frame's document, size or translations change),
-  is outdated, or is missing.
+  box (`measureOverflow`, asked when the frame's units shown or its size change, and each time its runtime shows a
+  new document, `onFrameShown`), is outdated, or is missing.
 - **⌘K**: "Show page in next language" (`l10n:next-language`, View menu, no chord).
 - **Words**: English and Portuguese, following `useLanguage()`; language names from `Intl.DisplayNames`.
 - **Look**: Doop's primitives (`Button`, `IconButton`, `Input`, `Textarea`, `Select`, menus, `PropertySection`,
@@ -309,23 +313,9 @@ the languages and what the page shows, and the controls that would change it are
 
 ## Platform gaps and limitations
 
-- **An edit of a translation in the frame also writes the frame.** Doop's runtime marks an edited text element
-  `data-doop-text` and serializes the whole document again, and FrameView saves what `strip` gives back. So the
-  first edit of a translated text is a real frame write (a version, `updatedBy` moves, and `store.updateFrame` drops
-  a `ready_for_dev` sign-off to `needs_review`), though the design did not change; FrameView also sends a save when
-  the stripped document is the stored source unchanged (no sign-off change then, but `updatedAt` moves and
-  `onFrameWritten` runs).
-- **The slots name a layer by its place, not its id.** `ElementSectionProps` and `LayerBadgeProps` carry `selector`
-  only (`ElementMenuProps` has `elementId` too), and the client API's `ensureElementId` stamps an id where there is
-  none, so it is no read. The package parses each frame's HTML once per version in the browser to find the id at a
-  selector (`src/client/elements.ts`).
-- **No word of when a frame's document shows a composition**, so overflow is measured on timers after a change.
-- **`recordIntegration` cannot extend a step**: the package keeps the step of a typing run and changes what its redo
-  writes. `strip` is not told whether a save is one of a typing run (FrameView's `discrete`).
-- **`layersTab.label` is a string** fixed at registration; the package's is a getter so it follows the interface
-  language (`actions` labels take a translator).
-- **`canvasIntegrationFetch` answers JSON only**; the export download fetches the route itself, with the composes
-  header spelled out (`COMPOSES_HEADER` is not in the client API).
+- **Overflow after a font or image loads**: `onFrameShown` says when a document is shown, not when its fonts,
+  images or stylesheets finish loading (the runtime's `doop:frame-updated`, which the editor's own measurements
+  follow), so a translation that only overflows in a late-loading face is marked at the next document or resize.
 - **Copies Doop does not report**: a layer copied (⌘D on a layer, a pasted element) gets new ids and no strings; a
   frame brought back by undo after a Doop restart, or past its ledger of 10,000 deletions, is a new frame. A deleted
   frame's rows are pruned a day after the deletion, by a later deletion.
