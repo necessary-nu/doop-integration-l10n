@@ -22,6 +22,9 @@ export interface RoomStore {
   /** the open canvas's state, null before its room's `init` */
   getState(): CanvasState | null
   canvasId(): string | null
+  /** hand the frame's composition a new data object, though its state is the same, so the frame is composed and
+   *  posted to its document again: what puts back a person's edit of a translation that was not saved */
+  recompose(frameId: string): void
 }
 
 const EMPTY: CanvasState = { languages: null, frames: {} }
@@ -61,6 +64,10 @@ export function createRoomStore(): RoomStore {
     },
     getState: () => state,
     canvasId: () => openCanvas,
+    recompose(frameId) {
+      const frame = state?.frames[frameId]
+      if (state && frame) set({ ...state, frames: { ...state.frames, [frameId]: { ...frame } } })
+    },
   }
 }
 
@@ -72,3 +79,6 @@ function isRoomMessage(value: unknown): value is RoomMessage {
   const type = (value as { type?: unknown } | null)?.type
   return type === 'languages' || type === 'frames'
 }
+
+/** The page's one store: the open canvas's room feeds it, and the editor's controls read it. */
+export const roomStore = createRoomStore()

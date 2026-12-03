@@ -67,3 +67,21 @@ describe('the room store', () => {
     expect(store.canvasId()).toBe('other')
   })
 })
+
+describe('recompose', () => {
+  it('hands a frame a new data object with the same content, and leaves the others', () => {
+    const store = createRoomStore()
+    store.onRoomData('canvas', init)
+    const one = store.frameData('one')
+    const two = store.frameData('two')
+    let heard = 0
+    store.subscribe(() => heard++)
+    store.recompose('one')
+    expect(heard).toBe(1)
+    expect(store.frameData('one')).not.toBe(one)
+    expect(store.frameData('one')).toEqual(one)
+    expect(store.frameData('two')).toBe(two)
+    store.recompose('nothing')
+    expect(heard).toBe(1)
+  })
+})
