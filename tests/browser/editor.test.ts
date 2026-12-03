@@ -357,6 +357,32 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     await alice.click('[data-slot="panel-icon-tab"][title="Strings"]')
   })
 
+  it('brings a deleted frame back with its translations when the deletion is undone', async () => {
+    await alice.click('[data-slot="panel-icon-tab"][title="Layers"]')
+    await alice.click(`[data-row-key="${frameId}"]`, { button: 'right' })
+    const remove = await alice.waitForFunction(() =>
+      [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find((item) =>
+        item.textContent?.startsWith('Delete frame'),
+      ),
+    )
+    await (remove as ElementHandle<Element>).click()
+    await alice.waitForSelector('iframe[title="Home"]', { hidden: true })
+    await eventually(async () => expect((await state()).frames[frameId]).toBeUndefined())
+
+    await focusCanvas(alice)
+    await chord(alice, 'z')
+    await frameShows(alice, 'h1', 'Hallo Welt, und willkommen auf unserer neuen Seite')
+    await frameShows(bob, 'h1', 'Hallo Welt, und willkommen auf unserer neuen Seite')
+    const restored = (
+      await owner.json<{ frames: Array<{ id: string; name: string }> }>('GET', `/api/canvases/${canvasId}`)
+    ).frames.find((frame) => frame.name === 'Home')!
+    expect(restored.id).not.toBe(frameId)
+    frameId = restored.id
+    expect(await germanOf('Design once, ship everywhere.')).toBe('Einmal entwerfen, überall ausliefern.')
+    expect((await state()).frames[frameId]!.shown).toBe('de')
+    await alice.click('[data-slot="panel-icon-tab"][title="Strings"]')
+  })
+
   it('exports the strings as a JSON file', async () => {
     const session = await alice.createCDPSession()
     await session.send('Browser.setDownloadBehavior', {
