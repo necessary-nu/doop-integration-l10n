@@ -22,6 +22,14 @@ const HOME = `<!doctype html><html><head></head><body style="margin:0;font-famil
 /** Where screenshots of a failing test go: `L10N_SHOTS`, else a directory in the system's temp. */
 const SHOTS = process.env.L10N_SHOTS ?? path.join(tmpdir(), 'l10n-browser-shots')
 
+/** With `L10N_SNAPSHOTS` set to a directory, a screenshot of each step's result goes there, to look the UI over. */
+async function snap(page: Page, name: string): Promise<void> {
+  const dir = process.env.L10N_SNAPSHOTS
+  if (!dir) return
+  mkdirSync(dir, { recursive: true })
+  await page.screenshot({ path: path.join(dir, `${name}.png`) })
+}
+
 interface StoredFrame {
   id: string
   html: string
@@ -199,6 +207,8 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
 
   it('makes the frame’s text translatable from its menu in the Layers panel', async () => {
     await alice.click(`[data-row-key="${frameId}"]`, { button: 'right' })
+    await alice.waitForSelector('[role="menu"] [data-l10n-make-all]', { visible: true })
+    await snap(alice, 'frame-menu')
     await pickMenuItem(alice, '[data-l10n-make-all]')
     await eventually(async () => expect(Object.keys((await state()).frames[frameId]?.units ?? {})).toHaveLength(2))
     const units = (await state()).frames[frameId]!.units
@@ -219,6 +229,14 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     await alice.keyboard.press('Enter')
     await alice.waitForSelector('[data-l10n-target="de"]')
     expect((await state()).languages).toEqual({ source: 'en', targets: ['de'] })
+    await alice.waitForSelector('[data-l10n-dot="de:missing"]')
+    await snap(alice, 'strings-tab-untranslated')
+
+    /* the Layers panel marks the frame as wanting German translations */
+    await alice.click('[data-slot="panel-icon-tab"][title="Layers"]')
+    await alice.waitForSelector(`[data-row-key="${frameId}"] [data-l10n-badge="missing"]`)
+    await snap(alice, 'layers-badge')
+    await alice.click('[data-slot="panel-icon-tab"][title="Strings"]')
 
     await typeInto(await stringsField(alice, 'Hello world'), 'Hallo Welt')
     await typeInto(await stringsField(alice, 'Design once, ship everywhere.'), 'Einmal entwerfen, überall ausliefern.')
@@ -226,7 +244,8 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     await eventually(async () =>
       expect(await germanOf('Design once, ship everywhere.')).toBe('Einmal entwerfen, überall ausliefern.'),
     )
-    await alice.waitForSelector('[data-l10n-dot="de:done"]')
+    await alice.waitForFunction(() => document.querySelectorAll('[data-l10n-dot="de:done"]').length === 2)
+    await snap(alice, 'strings-tab-translated')
   })
 
   it('flips the page from the canvas bar, writing no frame, and a second browser sees it', async () => {
@@ -235,6 +254,8 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     const before = (await stored()).html
 
     await alice.click('[data-l10n-switch]')
+    await alice.waitForSelector('[role="menu"] [data-l10n-language="de"]', { visible: true })
+    await snap(alice, 'canvas-bar-menu')
     await pickMenuItem(alice, '[data-l10n-language="de"]')
     await frameShows(alice, 'h1', 'Hallo Welt')
     await frameShows(alice, 'p', 'Einmal entwerfen, überall ausliefern.')
@@ -244,6 +265,7 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     await frameShows(bob, 'h1', 'Hallo Welt')
     await bob.waitForFunction(() => document.querySelector('[data-l10n-switch]')?.textContent === 'DE')
     expect((await stored()).html).toBe(before)
+    await snap(bob, 'second-browser-flipped')
   })
 
   it('takes an edit of the German text in the frame as the German string, leaving the source alone', async () => {
@@ -285,7 +307,7 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     expect((await stored()).html).not.toContain('schöne')
   })
 
-  it('marks a German text that does not fit its box', async () => {
+  it('marks a German text that does not fit its box, on the frame and in the element panel', async () => {
     await typeInto(await stringsField(alice, 'Hello world'), 'Hallo Welt, und willkommen auf unserer neuen Seite')
     await frameShows(alice, 'h1', 'Hallo Welt, und willkommen auf unserer neuen Seite')
     const marker = await alice.waitForSelector('[data-integration-marker="l10n"] [data-l10n-marker="overflow"]', {
@@ -294,6 +316,45 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     expect(await marker!.evaluate((el) => el.textContent)).toBe('DE · Overflows')
     /* the paragraph's text fits */
     expect(await alice.$$('[data-l10n-marker="overflow"]')).toHaveLength(1)
+
+    /* picked, the heading's translations show in the element panel, the German one overflowing */
+    const at = await onScreen(alice, 'h1')
+    await alice.mouse.click(at.x, at.y)
+    const field = await alice.waitForSelector('[data-l10n-section] textarea[data-l10n-field="de"]')
+    expect(await field!.evaluate((el) => (el as HTMLTextAreaElement).value)).toBe(
+      'Hallo Welt, und willkommen auf unserer neuen Seite',
+    )
+    await alice.waitForSelector('[data-l10n-section] [data-l10n-state="overflow"]')
+    await field!.evaluate((el) => el.scrollIntoView({ block: 'center' }))
+    await snap(alice, 'overflow-marker-and-element-section')
+    await focusCanvas(alice)
+  })
+
+  it('shows one layer in the source from its menu, and undo flips it back', async () => {
+    await alice.click('[data-slot="panel-icon-tab"][title="Layers"]')
+    const row = await alice.waitForFunction(() =>
+      [...document.querySelectorAll('[data-row-key]')].find((el) => el.textContent?.startsWith('Design once')),
+    )
+    await (row as ElementHandle<Element>).click({ button: 'right' })
+    const sub = await alice.waitForSelector('[role="menu"] [data-l10n-show-in]', { visible: true })
+    await sub!.hover()
+    await sub!.click()
+    await alice.waitForSelector('[data-l10n-show="en"]', { visible: true })
+    await snap(alice, 'element-menu-show-layer-in')
+    await alice.click('[data-l10n-show="en"]')
+    await frameShows(alice, 'p', 'Design once, ship everywhere.')
+    await frameShows(alice, 'h1', 'Hallo Welt, und willkommen auf unserer neuen Seite')
+    await frameShows(bob, 'p', 'Design once, ship everywhere.')
+    await eventually(async () => expect(Object.values((await state()).frames[frameId]!.layers)).toEqual(['en']))
+    /* the page as a whole shows German still, and the bar says so */
+    expect(await alice.$eval('[data-l10n-switch]', (el) => el.textContent)).toBe('DE')
+
+    await focusCanvas(alice)
+    await chord(alice, 'z')
+    await frameShows(alice, 'p', 'Einmal entwerfen, überall ausliefern.')
+    await frameShows(bob, 'p', 'Einmal entwerfen, überall ausliefern.')
+    expect((await state()).frames[frameId]!.layers).toEqual({})
+    await alice.click('[data-slot="panel-icon-tab"][title="Strings"]')
   })
 
   it('exports the strings as a JSON file', async () => {
