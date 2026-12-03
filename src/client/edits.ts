@@ -22,6 +22,7 @@ import {
   type UnitPick,
 } from './api.ts'
 import { languageName, tr } from './i18n.ts'
+import { languageShown } from './status.ts'
 import { roomStore } from './store.ts'
 
 /**
@@ -120,12 +121,8 @@ export async function flip(target: ShowTarget, language: string | null): Promise
   })
 }
 
-/** The language a page shows: one every frame on it shows (null: the source), or `mixed`. */
-export function pageLanguage(pageId: string): string | null | 'mixed' {
-  const shown = new Set(framesOfPage(pageId).map((frameId) => frameState(frameId)?.shown ?? null))
-  if (shown.size > 1) return 'mixed'
-  const [language = null] = shown
-  return language
+function pageLanguage(pageId: string): string | null | 'mixed' {
+  return languageShown(framesOfPage(pageId).map(frameState))
 }
 
 /** Show the page in view in the language after the one it shows, the source after the last. */
@@ -251,11 +248,11 @@ export function captureEdits(frameId: string, html: string): void {
   const canvasId = state.canvas?.id
   if (!canvasId || roomStore.canvasId() !== canvasId || !canEditOpenCanvas(state)) return
   for (const edit of edits) {
-    const unit = frameState(frameId)
-    if (!unit?.units[edit.elementId]) continue
+    const frame = frameState(frameId)
+    if (!frame?.units[edit.elementId]) continue
     const key = `${frameId}/${edit.elementId}/${edit.language}`
     const hash = contentHash(edit.html)
-    if (inflight.get(key) === hash || unit.strings[edit.elementId]?.[edit.language]?.htmlHash === hash) continue
+    if (inflight.get(key) === hash || frame.strings[edit.elementId]?.[edit.language]?.htmlHash === hash) continue
     inflight.set(key, hash)
     const queued = (queues.get(key) ?? Promise.resolve()).then(() => saveEdit(canvasId, frameId, edit, key, hash))
     queues.set(key, queued)

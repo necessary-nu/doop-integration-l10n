@@ -9,6 +9,14 @@ export function statusOf(frame: FrameState, elementId: string, language: string)
   return string.outdated ? 'outdated' : 'done'
 }
 
+/** The language these frames show: the one every one of them shows (null: the source), or `mixed`. */
+export function languageShown(frames: ReadonlyArray<FrameState | undefined>): string | null | 'mixed' {
+  const shown = new Set(frames.map((frame) => frame?.shown ?? null))
+  if (shown.size > 1) return 'mixed'
+  const [language = null] = shown
+  return language
+}
+
 /** A unit the frame shows in another language than the source, and how its translation there stands. */
 export interface Showing {
   elementId: string

@@ -1,6 +1,7 @@
 import { canEditOpenCanvas, canvasPages, pageFrames, useStore } from '@doop-design/integration-api'
 import { useMemo, useSyncExternalStore } from 'react'
 import type { CanvasState } from '../shared/model.ts'
+import { languageShown } from './status.ts'
 import { roomStore } from './store.ts'
 
 /** The open canvas's localisation state, re-rendering when the room or a write changes it. */
@@ -22,13 +23,10 @@ export function usePageId(): string | null {
 export function usePageLanguage(pageId: string | null): string | null | 'mixed' {
   const canvas = useStore((s) => s.canvas)
   const state = useCanvasState()
-  return useMemo(() => {
-    if (!canvas || !pageId) return null
-    const shown = new Set(pageFrames(canvas, pageId).map((frame) => state?.frames[frame.id]?.shown ?? null))
-    if (shown.size > 1) return 'mixed'
-    const [language = null] = shown
-    return language
-  }, [canvas, pageId, state])
+  return useMemo(
+    () => (canvas && pageId ? languageShown(pageFrames(canvas, pageId).map((frame) => state?.frames[frame.id])) : null),
+    [canvas, pageId, state],
+  )
 }
 
 /** Open the Strings tab of the Layers panel. */
