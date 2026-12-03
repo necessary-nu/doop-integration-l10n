@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
@@ -430,6 +430,36 @@ describe('an agent over MCP', () => {
     expect(Object.values(frames).every((frame) => frame.shown === null)).toBe(true)
     expect((await frameAs(home.id, false)).html).not.toContain('data-l10n-lang')
   })
+})
+
+/* Doop renders with a local Chrome (its server/screenshot.ts looks in these places) */
+const browser = [
+  process.env.CHROME_PATH,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+].find((candidate) => candidate && existsSync(candidate))
+
+describe.skipIf(!browser)('server renders', () => {
+  const render = async () => {
+    const res = await owner.get(`/i/${home.id}.png?scale=1`)
+    expect(res.status).toBe(200)
+    return Buffer.from(await res.arrayBuffer())
+  }
+
+  it('renders the language shown, a flip retiring the cached image', async () => {
+    await owner.json('PUT', l10n('/shown'), { frameId: home.id, language: null })
+    const source = await render()
+    expect((await render()).equals(source)).toBe(true)
+    await owner.json('PUT', l10n('/shown'), { frameId: home.id, language: 'de' })
+    const german = await render()
+    expect(german.equals(source)).toBe(false)
+    expect((await render()).equals(german)).toBe(true)
+    await owner.json('PUT', l10n('/shown'), { frameId: home.id, language: null })
+    expect((await render()).equals(german)).toBe(false)
+  }, 60_000)
 })
 
 describe('exchanging files', () => {
