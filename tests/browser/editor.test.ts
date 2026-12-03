@@ -17,6 +17,7 @@ import { findBrowserPath, launchChrome } from './chrome.ts'
 const HOME = `<!doctype html><html><head></head><body style="margin:0;font-family:sans-serif;background:#fff">
 <h1 style="position:absolute;left:40px;top:40px;width:300px;margin:0;font-size:32px;line-height:40px;white-space:nowrap;overflow:hidden">Hello world</h1>
 <p style="position:absolute;left:40px;top:120px;width:300px;margin:0;font-size:16px">Design once, ship everywhere.</p>
+<small style="position:absolute;left:40px;top:220px;font-size:14px">Version 1</small>
 </body></html>`
 
 /** Where screenshots of a failing test go: `L10N_SHOTS`, else a directory in the system's temp. */
@@ -33,6 +34,8 @@ async function snap(page: Page, name: string): Promise<void> {
 interface StoredFrame {
   id: string
   html: string
+  updatedAt: number
+  approval?: { status: string } | null
 }
 
 let doop: Doop
@@ -123,6 +126,35 @@ async function stringsField(page: Page, source: string, language = 'de'): Promis
   return handle as ElementHandle<HTMLTextAreaElement>
 }
 
+/** Select all the text of the frame element `selector` names and type `text` over it, then leave the edit. */
+async function retype(page: Page, selector: string, text: string): Promise<void> {
+  const at = await onScreen(page, selector)
+  await page.mouse.click(at.x, at.y)
+  await page.mouse.click(at.x, at.y, { count: 2 })
+  const doc = await frameDocument(page)
+  await doc.waitForSelector('[contenteditable]')
+  await doc.evaluate((selector) => {
+    const range = document.createRange()
+    range.selectNodeContents(document.querySelector(selector)!)
+    getSelection()!.removeAllRanges()
+    getSelection()!.addRange(range)
+  }, selector)
+  await page.keyboard.type(text)
+  await page.keyboard.press('Escape')
+}
+
+/** The saves of the frame (`PATCH /api/frames/:id`) a page sends while it is counted. */
+function countSaves(page: Page): { saves: () => number; stop: () => void } {
+  let saves = 0
+  const listener = (request: { method(): string; url(): string }) => {
+    if (request.method() === 'PATCH' && new URL(request.url()).pathname === `/api/frames/${frameId}`) saves++
+  }
+  page.on('request', listener)
+  return { saves: () => saves, stop: () => void page.off('request', listener) }
+}
+
+const versionsOf = async () => (await owner.json<unknown[]>('GET', `/api/frames/${frameId}/versions`)).length
+
 /** Leave any text edit and selection, and put the keyboard on the canvas: a click on the empty stage. */
 async function focusCanvas(page: Page): Promise<void> {
   await page.keyboard.press('Escape')
@@ -210,7 +242,7 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     await alice.waitForSelector('[role="menu"] [data-l10n-make-all]', { visible: true })
     await snap(alice, 'frame-menu')
     await pickMenuItem(alice, '[data-l10n-make-all]')
-    await eventually(async () => expect(Object.keys((await state()).frames[frameId]?.units ?? {})).toHaveLength(2))
+    await eventually(async () => expect(Object.keys((await state()).frames[frameId]?.units ?? {})).toHaveLength(3))
     const units = (await state()).frames[frameId]!.units
     expect(Object.values(units).map((unit) => unit.sourceHtml)).toEqual(
       expect.arrayContaining(['Hello world', 'Design once, ship everywhere.']),
@@ -218,7 +250,7 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     /* stamping ids is an annotation: the design is the same */
     const html = (await stored()).html
     expect(html).toContain('>Hello world</h1>')
-    expect(html.match(/data-doop-id=/g)).toHaveLength(2)
+    expect(html.match(/data-doop-id=/g)).toHaveLength(3)
   })
 
   it('names the languages and enters a translation in the Strings tab', async () => {
@@ -235,6 +267,8 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     /* the Layers panel marks the frame as wanting German translations */
     await alice.click('[data-slot="panel-icon-tab"][title="Layers"]')
     await alice.waitForSelector(`[data-row-key="${frameId}"] [data-l10n-badge="missing"]`)
+    /* and each of its three texts, on their own rows */
+    await alice.waitForFunction(() => document.querySelectorAll('[data-l10n-badge="missing"]').length === 4)
     await snap(alice, 'layers-badge')
     await alice.click('[data-slot="panel-icon-tab"][title="Strings"]')
 
@@ -268,34 +302,29 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     await snap(bob, 'second-browser-flipped')
   })
 
-  it('takes an edit of the German text in the frame as the German string, leaving the source alone', async () => {
-    const before = (await stored()).html
-    const at = await onScreen(alice, 'h1')
-    await alice.mouse.click(at.x, at.y)
-    await alice.mouse.click(at.x, at.y, { count: 2 })
-    const doc = await frameDocument(alice)
-    await doc.waitForSelector('[contenteditable]')
-    await doc.evaluate(() => {
-      const h1 = document.querySelector('h1')!
-      const range = document.createRange()
-      range.selectNodeContents(h1)
-      getSelection()!.removeAllRanges()
-      getSelection()!.addRange(range)
+  it('takes an edit of the German text in the frame as the German string, writing no frame', async () => {
+    const signed = await stored()
+    await owner.json('PUT', `/api/frames/${frameId}/approval`, {
+      status: 'ready_for_dev',
+      expectedUpdatedAt: signed.updatedAt,
     })
-    await alice.keyboard.type('Hallo schöne Welt')
-    await alice.keyboard.press('Escape')
+    const before = await stored()
+    const versions = await versionsOf()
+    const counted = countSaves(alice)
+    await retype(alice, 'h1', 'Hallo schöne Welt')
 
     await eventually(async () => expect(await germanOf('Hello world')).toBe('Hallo schöne Welt'), 15_000)
-    const after = (await stored()).html
-    expect(after).toContain('>Hello world</h1>')
-    expect(after).not.toContain('schöne')
-    expect(after).not.toContain('data-l10n-')
-    /* the frame's source is what it was, but for the browser's serialization and the mark Doop's runtime gives an
-       element whose text was edited */
-    const design = (html: string) => html.replace(/ data-doop-text=""/g, '').replace(/\s+/g, '')
-    expect(design(after)).toBe(design(before))
     await frameShows(alice, 'h1', 'Hallo schöne Welt')
     await frameShows(bob, 'h1', 'Hallo schöne Welt')
+    /* the frame is the same document: nothing sent, its version, author and sign-off as they were */
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    counted.stop()
+    expect(counted.saves()).toBe(0)
+    const after = await stored()
+    expect(after.html).toBe(before.html)
+    expect(after.updatedAt).toBe(before.updatedAt)
+    expect(after.approval?.status).toBe('ready_for_dev')
+    expect(await versionsOf()).toBe(versions)
   })
 
   it('undoes the edit: the previous German string comes back', async () => {
@@ -305,6 +334,30 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     await frameShows(alice, 'h1', 'Hallo Welt')
     await frameShows(bob, 'h1', 'Hallo Welt')
     expect((await stored()).html).not.toContain('schöne')
+  })
+
+  it('saves an edit of text the frame shows untranslated, as an edit of its design', async () => {
+    const before = await stored()
+    const counted = countSaves(alice)
+    /* German is shown, but this text has no German yet: what shows is the source */
+    await alice.waitForSelector('[data-integration-marker="l10n"] [data-l10n-marker="missing"]')
+    await retype(alice, 'small', 'Version 2')
+    await eventually(async () => expect((await stored()).html).toContain('>Version 2</small>'))
+    counted.stop()
+    expect(counted.saves()).toBeGreaterThan(0)
+    const after = await stored()
+    expect(after.updatedAt).toBeGreaterThan(before.updatedAt)
+    expect(after.approval?.status).toBe('needs_review')
+    expect(after.html).not.toContain('data-l10n-')
+    /* the unit's source follows, and the German texts are as they were */
+    await eventually(async () =>
+      expect(Object.values((await state()).frames[frameId]!.units).map((unit) => unit.sourceHtml)).toContain(
+        'Version 2',
+      ),
+    )
+    expect(await germanOf('Hello world')).toBe('Hallo Welt')
+    await frameShows(bob, 'small', 'Version 2')
+    await focusCanvas(alice)
   })
 
   it('marks a German text that does not fit its box, on the frame and in the element panel', async () => {
