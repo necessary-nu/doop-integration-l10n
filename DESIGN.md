@@ -32,7 +32,7 @@ src/client/            store.ts (room store), api.ts (routes), edits.ts (undoabl
 src/client.css         client.css: the controls' layout on Doop's design tokens
 migrations/            drizzle-kit output (`bun run migrations` after changing src/tables.ts)
 tests/unit/            vitest: the shared logic, the client store, the edit capture (Doop's client API mocked)
-tests/e2e/             vitest: the package on a real Doop server, over HTTP, the room and MCP
+tests/e2e/             vitest: the package on a real Doop server, over HTTP, the room, MCP and a Doop Agent run
 tests/browser/         vitest + puppeteer-core: the package in Doop's real editor, in Chrome
 ```
 
@@ -233,8 +233,9 @@ All `openWorldHint: false`; refusals come back as tool errors; attribution is `a
 | `show_language`     | flip a `page_id`, a `frame_id`, or a `frame_id` + `element_id`; null = source                                              | no       | no          | yes        |
 
 `mcpGuideLines` adds one bullet to the agent guide. Agents read frames as their source (`get_frame`), never the
-translation. The built-in Doop Agent will see these tools once Doop's platform change letting the resident agent use
-extension tools lands; nothing here needs to change for it.
+translation. The built-in Doop Agent has the same tools in its runs (`canvas_id` optional there, its own canvas when
+left out; the guide lines in its `# Integration tools` system block), and `set_translation` and `show_language` count
+as its delivered work: `tests/e2e/agent.test.ts` runs a card through it against a stand-in for the Anthropic API.
 
 ### Exchange (`src/shared/exchange.ts`)
 
