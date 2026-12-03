@@ -47,6 +47,7 @@ const integration: ClientIntegration = {
       menu: 'view',
       section: 90,
       edit: true,
+      enabled: () => !!roomStore.getState()?.languages?.targets.length,
       run: showNextLanguage,
     },
   ],
