@@ -1,0 +1,62 @@
+# Localisation for Doop
+
+An integration package for [Doop](https://github.com/doop-design/doop) (id `l10n`) that flips a page, a frame or a
+single layer between languages.
+
+Translations live in the package's own tables, not in the frames. A flip changes what Doop shows wherever it composes
+a frame (the editor, server renders, exports) without writing the frame, so it creates no version and keeps sign-off.
+Editing translated text in a flipped frame edits that language's string, not the design. A translation whose source
+text has changed since it was made is shown as outdated.
+
+What it adds to Doop:
+
+- **Canvas bar:** a language switch for the page.
+- **Menus:** "Show in ▸" on page, frame and element menus, plus "Make translatable" and "Make all text translatable".
+- **Element panel:** a section with each language's string and its state: missing, outdated or overflowing.
+- **Layers panel:** a Strings tab, with source and target languages and JSON and XLIFF 1.2 import and export.
+- **Layers badges and frame markers:** for missing, outdated and overflowing translations.
+- **⌘K:** "Show page in next language".
+- **MCP tools** for agents, the built-in Doop Agent included: `get_translations`, `set_languages`,
+  `make_translatable`, `set_translation` and `show_language`.
+
+The design as built is in [DESIGN.md](DESIGN.md).
+
+## Requirements
+
+This package needs a Doop server with integration packages, from
+[`feat/integration-packages`](https://github.com/necessary-nu/doop/tree/feat/integration-packages). The package
+manifest uses `apiVersion` 1.
+
+## Install
+
+Build the package, copy `dist/l10n` into the Doop server's integrations directory (`DOOP_INTEGRATIONS_DIR`, which
+Doop's `docker-compose.yml` mounts from `./integrations`), and restart the server. The Integrations page lists it as
+"Localisation 0.1.0".
+
+## Build
+
+The types come from `@doop-design/integration-api`, which isn't published yet. Until it is, build them from a Doop
+checkout beside this repo:
+
+```sh
+git -C ../doop switch feat/integration-packages
+(cd ../doop && bun install && bun run pack:integration-api)
+bun install
+bun run build        # writes dist/l10n
+bun run typecheck
+```
+
+## Tests
+
+```sh
+bun run test         # unit
+bun run test:e2e     # boots a real Doop server from ../doop (or DOOP_DIR) with the package mounted
+bun run test:browser # Doop's production client in Chrome (CHROME_PATH, or the browser Doop's tests find)
+```
+
+## License
+
+Copyright 2026 Necessary Innovations AB.
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your
+option.

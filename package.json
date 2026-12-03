@@ -4,7 +4,7 @@
   "private": true,
   "description": "Localisation for Doop: flip a page, a frame or a layer between languages without writing the frame.",
   "type": "module",
-  "license": "AGPL-3.0-only",
+  "license": "Apache-2.0 OR MIT",
   "engines": {
     "node": ">=26"
   },
