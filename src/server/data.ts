@@ -100,7 +100,10 @@ export function createData(doop: IntegrationServerApi, t: Tables) {
       doop.db.select().from(t.strings).where(eq(t.strings.canvasId, canvasId)),
       doop.db.select().from(t.shown).where(eq(t.shown.canvasId, canvasId)),
     ])
-    return { languages: lang, frames: Object.fromEntries(statesOf(units, strings, shown)) }
+    /* rows of a frame the canvas no longer has (deleted while the package was not installed) are not its state */
+    const onCanvas = new Set(doop.getCanvas(canvasId)?.frames.map((frame) => frame.id))
+    const frames = [...statesOf(units, strings, shown)].filter(([frameId]) => onCanvas.has(frameId))
+    return { languages: lang, frames: Object.fromEntries(frames) }
   }
 
   async function readFrames(canvasId: string, frameIds: readonly string[]): Promise<Map<string, FrameState>> {

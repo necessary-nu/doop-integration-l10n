@@ -31,7 +31,9 @@ export interface ExportedStrings {
 }
 
 /** One translation read from a file: `sourceHash` is the hash of the source the file paired it with, when the file
- *  has one, so a translation made against an older source comes in outdated. */
+ *  has one, so a translation made against an older source comes in outdated; `NEEDS_REVIEW` when the file says it
+ *  still needs review (an XLIFF `needs-review-*` state, `outdated: true` in JSON), so it stays outdated until someone
+ *  saves it again. */
 export interface ImportedString {
   frameId: string
   elementId: string
@@ -41,6 +43,11 @@ export interface ImportedString {
 }
 
 export class ImportError extends Error {}
+
+/** The `sourceHash` of a translation that needs review whatever its source: no content hashes to it. */
+export const NEEDS_REVIEW = ''
+
+const REVIEW_STATES = /^(needs-review|needs-adaptation|needs-l10n|needs-translation|new$)/
 
 /** The units of a canvas's state as exported: the frames `frameIds` names in that order (else every frame, by name),
  *  units in each frame by element id; `languages` keeps only those translations, and missing units are left out. */
@@ -155,12 +162,12 @@ export function fromXliff(xml: string): ImportedString[] {
       const html = inlineText(target.children)
       if (!html.trim()) continue
       const source = child(unit, 'source')
-      strings.push({
-        ...key,
-        language,
-        html,
-        ...(source ? { sourceHash: contentHash(inlineText(source.children)) } : {}),
-      })
+      const sourceHash = REVIEW_STATES.test(target.attrs.state ?? '')
+        ? NEEDS_REVIEW
+        : source
+          ? contentHash(inlineText(source.children))
+          : undefined
+      strings.push({ ...key, language, html, ...(sourceHash !== undefined ? { sourceHash } : {}) })
     }
   }
   return strings
@@ -190,9 +197,11 @@ export function fromJson(json: string): ImportedString[] {
     const against =
       typeof source === 'string' ? contentHash(source) : typeof sourceHash === 'string' ? sourceHash : undefined
     for (const [language, translation] of Object.entries(translations as Record<string, unknown>)) {
-      const html = typeof translation === 'string' ? translation : (translation as { html?: unknown } | null)?.html
+      const entry = typeof translation === 'string' ? { html: translation } : (translation as Record<string, unknown>)
+      const html = entry?.html
       if (typeof html !== 'string' || !html.trim()) continue
-      strings.push({ frameId, elementId, language, html, ...(against ? { sourceHash: against } : {}) })
+      const sourceHash = entry.outdated === true ? NEEDS_REVIEW : against
+      strings.push({ frameId, elementId, language, html, ...(sourceHash !== undefined ? { sourceHash } : {}) })
     }
   }
   return strings

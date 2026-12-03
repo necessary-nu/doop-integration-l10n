@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   ImportError,
+  NEEDS_REVIEW,
   exportedStrings,
   fromJson,
   fromXliff,
@@ -85,6 +86,8 @@ describe('JSON', () => {
       html: 'Bonjour <b>le monde</b> & « amis »',
       sourceHash: contentHash('Hello <b>world</b> & "friends"'),
     })
+    /* the German one was outdated when exported: it comes back needing review */
+    expect(strings).toContainEqual(expect.objectContaining({ language: 'de', sourceHash: NEEDS_REVIEW }))
     expect(strings).toHaveLength(2)
   })
 
@@ -133,7 +136,7 @@ describe('XLIFF 1.2', () => {
         elementId: 'title0',
         language: 'de',
         html: 'Hallo',
-        sourceHash: exported.units[1]!.sourceHash,
+        sourceHash: NEEDS_REVIEW,
       },
     ])
   })
