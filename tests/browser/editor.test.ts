@@ -1,0 +1,338 @@
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import type { Browser, BrowserContext, ElementHandle, KeyInput, Frame as PageFrame, Page } from 'puppeteer-core'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import type { CanvasState } from '../../src/shared/model.ts'
+import { Person, eventually, startDoop, type Doop } from '../e2e/doop.ts'
+import { findBrowserPath, launchChrome } from './chrome.ts'
+
+/**
+ * The package in Doop's real editor: a production Doop server serving its built client, with this package mounted,
+ * driven in Chrome. The owner sets the canvas's languages, makes a frame's text translatable, translates it, flips
+ * the page and edits the German text in the frame; a second person on the canvas, in a browser of their own, sees
+ * every change as it happens.
+ */
+
+const HOME = `<!doctype html><html><head></head><body style="margin:0;font-family:sans-serif;background:#fff">
+<h1 style="position:absolute;left:40px;top:40px;width:300px;margin:0;font-size:32px;line-height:40px;white-space:nowrap;overflow:hidden">Hello world</h1>
+<p style="position:absolute;left:40px;top:120px;width:300px;margin:0;font-size:16px">Design once, ship everywhere.</p>
+</body></html>`
+
+/** Where screenshots of a failing test go: `L10N_SHOTS`, else a directory in the system's temp. */
+const SHOTS = process.env.L10N_SHOTS ?? path.join(tmpdir(), 'l10n-browser-shots')
+
+interface StoredFrame {
+  id: string
+  html: string
+}
+
+let doop: Doop
+let browser: Browser
+let owner: Person
+let reader: Person
+let canvasId: string
+let frameId: string
+/** the owner's editor, and the reader's in a browser context of their own */
+let alice: Page
+let bob: Page
+let downloads: string
+const pageErrors: string[] = []
+
+const l10n = (route = '') => `/api/canvases/${canvasId}/l10n${route}`
+const state = () => owner.json<CanvasState>('GET', l10n())
+/** The frame as stored: its source, as the editor is sent it. */
+async function stored(): Promise<StoredFrame> {
+  const res = await owner.get(`/api/canvases/${canvasId}`, true)
+  return ((await res.json()) as { frames: StoredFrame[] }).frames.find((frame) => frame.id === frameId)!
+}
+const germanOf = async (source: string) => {
+  const frame = (await state()).frames[frameId]!
+  const [elementId] = Object.entries(frame.units).find(([, unit]) => unit.sourceHtml === source)!
+  return frame.strings[elementId]?.de?.html
+}
+
+async function openAs(person: Person, url: string): Promise<{ context: BrowserContext; page: Page }> {
+  const context = await browser.createBrowserContext()
+  await context.setCookie(...[...person.cookies].map(([name, value]) => ({ name, value, domain: 'localhost' })))
+  const page = await context.newPage()
+  page.setDefaultTimeout(15_000)
+  await page.setViewport({ width: 1500, height: 950 })
+  page.on('pageerror', (error) => pageErrors.push(String(error)))
+  page.on('console', (message) => {
+    if (message.type() === 'error' && message.text().includes('[integrations]')) pageErrors.push(message.text())
+  })
+  await page.goto(url)
+  return { context, page }
+}
+
+async function frameDocument(page: Page): Promise<PageFrame> {
+  const iframe = await page.waitForSelector('iframe[title="Home"]')
+  return (await iframe!.contentFrame())!
+}
+
+/** The text of the first element `selector` names in the frame's document, once it is `text`. */
+async function frameShows(page: Page, selector: string, text: string): Promise<void> {
+  const doc = await frameDocument(page)
+  await doc.waitForFunction(
+    (selector, text) => document.querySelector(selector)?.textContent === text,
+    {},
+    selector,
+    text,
+  )
+}
+
+/** Where an element of the frame is on the page's screen. */
+async function onScreen(page: Page, selector: string): Promise<{ x: number; y: number }> {
+  const iframe = (await page.$('iframe[title="Home"]'))!
+  const outer = await iframe.evaluate((el) => el.getBoundingClientRect().toJSON() as DOMRect)
+  const inner = await (await iframe.contentFrame())!.$eval(
+    selector,
+    (el) => el.getBoundingClientRect().toJSON() as DOMRect,
+  )
+  const zoom = outer.width / 480
+  return { x: outer.x + (inner.x + 10) * zoom, y: outer.y + (inner.y + inner.height / 2) * zoom }
+}
+
+/** Click the item `selector` names in whatever menu is open. */
+async function pickMenuItem(page: Page, selector: string): Promise<void> {
+  const item = await page.waitForSelector(`[role="menu"] ${selector}`, { visible: true })
+  await item!.click()
+}
+
+async function stringsField(page: Page, source: string, language = 'de'): Promise<ElementHandle<HTMLTextAreaElement>> {
+  const handle = await page.waitForFunction(
+    (source, language) => {
+      for (const cell of document.querySelectorAll('[data-l10n-cell]'))
+        if (cell.querySelector('.l10n-source')?.textContent === source)
+          return cell.querySelector(`textarea[data-l10n-field="${language}"]`)
+      return null
+    },
+    {},
+    source,
+    language,
+  )
+  return handle as ElementHandle<HTMLTextAreaElement>
+}
+
+/** Leave any text edit and selection, and put the keyboard on the canvas: a click on the empty stage. */
+async function focusCanvas(page: Page): Promise<void> {
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Escape')
+  await page.mouse.click(390, 250)
+}
+
+async function chord(page: Page, key: KeyInput): Promise<void> {
+  await page.keyboard.down('Meta')
+  await page.keyboard.press(key)
+  await page.keyboard.up('Meta')
+}
+
+async function typeInto(field: ElementHandle<HTMLTextAreaElement>, text: string): Promise<void> {
+  await field.click({ count: 3 })
+  await field.evaluate((el) => el.select())
+  await field.type(text)
+  await field.evaluate((el) => el.blur())
+}
+
+describe.skipIf(!findBrowserPath())('the localisation package in the editor', () => {
+  beforeAll(async () => {
+    doop = await startDoop({}, { client: true })
+    try {
+      browser = await launchChrome()
+      owner = await new Person(doop).signUp('l10n-owner@test.dev', 'Owner')
+      reader = await new Person(doop).signUp('l10n-reader@test.dev', 'Reader')
+      canvasId = (await owner.json<{ id: string }>('POST', '/api/canvases', { name: 'Localised site' })).id
+      expect((await owner.send('PATCH', `/api/canvases/${canvasId}`, { linkAccess: 'view' })).status).toBe(200)
+      frameId = (
+        await owner.json<{ id: string }>('POST', `/api/canvases/${canvasId}/frames`, {
+          name: 'Home',
+          html: HOME,
+          width: 480,
+          height: 320,
+        })
+      ).id
+      downloads = mkdtempSync(path.join(tmpdir(), 'l10n-downloads-'))
+    } catch (error) {
+      throw new Error(`${String(error)}\n--- Doop's log ---\n${doop.log()}`)
+    }
+  })
+
+  afterAll(async () => {
+    await browser?.close()
+    await doop?.stop()
+    if (process.env.L10N_E2E_LOG) writeFileSync(process.env.L10N_E2E_LOG, doop.log())
+    doop?.remove()
+  })
+
+  beforeEach((context) => {
+    context.onTestFailed(async () => {
+      mkdirSync(SHOTS, { recursive: true })
+      const name = context.task.name.replace(/[^\w]+/g, '-').slice(0, 60)
+      for (const [who, page] of [
+        ['alice', alice],
+        ['bob', bob],
+      ] as const)
+        if (page && !page.isClosed()) await page.screenshot({ path: path.join(SHOTS, `${name}-${who}.png`) })
+      console.error(`screenshots in ${SHOTS}; page errors: ${JSON.stringify(pageErrors)}`)
+    })
+  })
+
+  it('loads the package’s client in the browser, its control in the canvas bar', async () => {
+    const { page: integrations } = await openAs(owner, `${doop.base}/integrations`)
+    /* listed by name and version, with no reason it did not load on the server or in this browser */
+    const row = await integrations.waitForFunction(
+      () =>
+        [...document.querySelectorAll('[data-slot="card-row"]')].find(
+          (el) => el.querySelector('[data-package-name]')?.textContent === 'Localisation',
+        )?.textContent ?? null,
+    )
+    expect(await row.jsonValue()).toBe('Localisation0.1.0')
+    await integrations.close()
+
+    alice = (await openAs(owner, `${doop.base}/c/${canvasId}`)).page
+    await frameShows(alice, 'h1', 'Hello world')
+    const bar = await alice.waitForSelector('[data-l10n-switch]')
+    expect(await bar!.evaluate((el) => el.textContent)).toBe('Translate')
+    expect(pageErrors).toEqual([])
+  })
+
+  it('makes the frame’s text translatable from its menu in the Layers panel', async () => {
+    await alice.click(`[data-row-key="${frameId}"]`, { button: 'right' })
+    await pickMenuItem(alice, '[data-l10n-make-all]')
+    await eventually(async () => expect(Object.keys((await state()).frames[frameId]?.units ?? {})).toHaveLength(2))
+    const units = (await state()).frames[frameId]!.units
+    expect(Object.values(units).map((unit) => unit.sourceHtml)).toEqual(
+      expect.arrayContaining(['Hello world', 'Design once, ship everywhere.']),
+    )
+    /* stamping ids is an annotation: the design is the same */
+    const html = (await stored()).html
+    expect(html).toContain('>Hello world</h1>')
+    expect(html.match(/data-doop-id=/g)).toHaveLength(2)
+  })
+
+  it('names the languages and enters a translation in the Strings tab', async () => {
+    await alice.click('[data-slot="panel-icon-tab"][title="Strings"]')
+    await alice.waitForSelector('[data-l10n-tab]')
+    expect(await alice.$eval('input[data-l10n-source]', (el) => (el as HTMLInputElement).value)).toBe('en')
+    await alice.type('input[data-l10n-add-language]', 'de')
+    await alice.keyboard.press('Enter')
+    await alice.waitForSelector('[data-l10n-target="de"]')
+    expect((await state()).languages).toEqual({ source: 'en', targets: ['de'] })
+
+    await typeInto(await stringsField(alice, 'Hello world'), 'Hallo Welt')
+    await typeInto(await stringsField(alice, 'Design once, ship everywhere.'), 'Einmal entwerfen, überall ausliefern.')
+    await eventually(async () => expect(await germanOf('Hello world')).toBe('Hallo Welt'))
+    await eventually(async () =>
+      expect(await germanOf('Design once, ship everywhere.')).toBe('Einmal entwerfen, überall ausliefern.'),
+    )
+    await alice.waitForSelector('[data-l10n-dot="de:done"]')
+  })
+
+  it('flips the page from the canvas bar, writing no frame, and a second browser sees it', async () => {
+    bob = (await openAs(reader, `${doop.base}/c/${canvasId}`)).page
+    await frameShows(bob, 'h1', 'Hello world')
+    const before = (await stored()).html
+
+    await alice.click('[data-l10n-switch]')
+    await pickMenuItem(alice, '[data-l10n-language="de"]')
+    await frameShows(alice, 'h1', 'Hallo Welt')
+    await frameShows(alice, 'p', 'Einmal entwerfen, überall ausliefern.')
+    expect(await (await frameDocument(alice)).$eval('h1', (el) => el.getAttribute('lang'))).toBe('de')
+    await alice.waitForFunction(() => document.querySelector('[data-l10n-switch]')?.textContent === 'DE')
+
+    await frameShows(bob, 'h1', 'Hallo Welt')
+    await bob.waitForFunction(() => document.querySelector('[data-l10n-switch]')?.textContent === 'DE')
+    expect((await stored()).html).toBe(before)
+  })
+
+  it('takes an edit of the German text in the frame as the German string, leaving the source alone', async () => {
+    const before = (await stored()).html
+    const at = await onScreen(alice, 'h1')
+    await alice.mouse.click(at.x, at.y)
+    await alice.mouse.click(at.x, at.y, { count: 2 })
+    const doc = await frameDocument(alice)
+    await doc.waitForSelector('[contenteditable]')
+    await doc.evaluate(() => {
+      const h1 = document.querySelector('h1')!
+      const range = document.createRange()
+      range.selectNodeContents(h1)
+      getSelection()!.removeAllRanges()
+      getSelection()!.addRange(range)
+    })
+    await alice.keyboard.type('Hallo schöne Welt')
+    await alice.keyboard.press('Escape')
+
+    await eventually(async () => expect(await germanOf('Hello world')).toBe('Hallo schöne Welt'), 15_000)
+    const after = (await stored()).html
+    expect(after).toContain('>Hello world</h1>')
+    expect(after).not.toContain('schöne')
+    expect(after).not.toContain('data-l10n-')
+    /* the frame's source is what it was, but for the browser's serialization and the mark Doop's runtime gives an
+       element whose text was edited */
+    const design = (html: string) => html.replace(/ data-doop-text=""/g, '').replace(/\s+/g, '')
+    expect(design(after)).toBe(design(before))
+    await frameShows(alice, 'h1', 'Hallo schöne Welt')
+    await frameShows(bob, 'h1', 'Hallo schöne Welt')
+  })
+
+  it('undoes the edit: the previous German string comes back', async () => {
+    await focusCanvas(alice)
+    await chord(alice, 'z')
+    await eventually(async () => expect(await germanOf('Hello world')).toBe('Hallo Welt'))
+    await frameShows(alice, 'h1', 'Hallo Welt')
+    await frameShows(bob, 'h1', 'Hallo Welt')
+    expect((await stored()).html).not.toContain('schöne')
+  })
+
+  it('marks a German text that does not fit its box', async () => {
+    await typeInto(await stringsField(alice, 'Hello world'), 'Hallo Welt, und willkommen auf unserer neuen Seite')
+    await frameShows(alice, 'h1', 'Hallo Welt, und willkommen auf unserer neuen Seite')
+    const marker = await alice.waitForSelector('[data-integration-marker="l10n"] [data-l10n-marker="overflow"]', {
+      timeout: 10_000,
+    })
+    expect(await marker!.evaluate((el) => el.textContent)).toBe('DE · Overflows')
+    /* the paragraph's text fits */
+    expect(await alice.$$('[data-l10n-marker="overflow"]')).toHaveLength(1)
+  })
+
+  it('exports the strings as a JSON file', async () => {
+    const session = await alice.createCDPSession()
+    await session.send('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: downloads,
+      browserContextId: alice.browserContext().id,
+    })
+    await alice.click('[data-l10n-export="json"]')
+    const file = await eventually(async () => {
+      const [name] = readdirSync(downloads).filter((entry) => entry.endsWith('.json'))
+      if (!name) throw new Error('no download yet')
+      return path.join(downloads, name)
+    })
+    expect(path.basename(file)).toBe('Localised-site.json')
+    const exported = JSON.parse(readFileSync(file, 'utf8')) as {
+      source: string
+      languages: string[]
+      units: Array<{ source: string; translations: Record<string, { html: string }> }>
+    }
+    expect(exported).toMatchObject({ source: 'en', languages: ['de'] })
+    expect(exported.units.map((unit) => [unit.source, unit.translations.de?.html])).toEqual(
+      expect.arrayContaining([
+        ['Hello world', 'Hallo Welt, und willkommen auf unserer neuen Seite'],
+        ['Design once, ship everywhere.', 'Einmal entwerfen, überall ausliefern.'],
+      ]),
+    )
+  })
+
+  it('shows the page in the next language from ⌘K', async () => {
+    await focusCanvas(alice)
+    await chord(alice, 'k')
+    await alice.waitForSelector('[cmdk-input]')
+    await alice.keyboard.type('next language')
+    await alice.keyboard.press('Enter')
+    await frameShows(alice, 'h1', 'Hello world')
+    await frameShows(bob, 'h1', 'Hello world')
+    expect((await state()).frames[frameId]!.shown).toBeNull()
+    expect(pageErrors).toEqual([])
+  })
+})

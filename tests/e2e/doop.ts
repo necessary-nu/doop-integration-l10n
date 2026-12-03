@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -8,8 +8,12 @@ import WebSocket from 'ws'
 /**
  * A real Doop server with this package mounted, the way Doop's own tests start one (its tests/harness.ts): Node
  * running `server/index.ts` from a Doop checkout, in a temp working directory of its own (PGlite persists to
- * `<cwd>/data/pg`, and no `dist` is found there, so no page is served), with the built package copied into a temp
- * integrations directory. The checkout is `DOOP_DIR`, else `../doop` beside this repo.
+ * `<cwd>/data/pg`), with the built package copied into a temp integrations directory. The checkout is `DOOP_DIR`,
+ * else `../doop` beside this repo.
+ *
+ * Without `client`, no `dist` is found in the working directory, so no page is served. With it, the server runs in
+ * production and serves the checkout's built client (`bun run build` there) as Doop's own browser tests do: `dist`
+ * linked into the working directory before boot, so the page written at boot carries the package's client.
  */
 
 export const DOOP_DIR = path.resolve(process.env.DOOP_DIR ?? path.join(import.meta.dirname, '..', '..', '..', 'doop'))
@@ -39,10 +43,15 @@ function freePort(): Promise<number> {
   })
 }
 
-export async function startDoop(env: Record<string, string> = {}): Promise<Doop> {
+export async function startDoop(env: Record<string, string> = {}, { client = false } = {}): Promise<Doop> {
   const entry = path.join(DOOP_DIR, 'server', 'index.ts')
   if (!existsSync(entry)) throw new Error(`no Doop checkout at ${DOOP_DIR} (set DOOP_DIR)`)
   const dir = mkdtempSync(path.join(tmpdir(), 'doop-l10n-e2e-'))
+  if (client) {
+    const dist = path.join(DOOP_DIR, 'dist')
+    if (!existsSync(path.join(dist, 'index.html'))) throw new Error(`no client build in ${dist} (bun run build there)`)
+    symlinkSync(dist, path.join(dir, 'dist'), 'junction')
+  }
   const integrations = mkdtempSync(path.join(tmpdir(), 'doop-l10n-packages-'))
   cpSync(PACKAGE_DIR, path.join(integrations, 'l10n'), { recursive: true })
   const port = await freePort()
@@ -59,9 +68,10 @@ export async function startDoop(env: Record<string, string> = {}): Promise<Doop>
     DOOP_WRITE_BOUNDARY: 'throw',
     DOOP_TEST_HOOKS: 'true',
     DOOP_INTEGRATIONS_DIR: integrations,
-    ...env,
   }
   delete childEnv.NODE_ENV
+  if (client) Object.assign(childEnv, { NODE_ENV: 'production', BETTER_AUTH_SECRET: 'only-for-the-l10n-browser-test' })
+  Object.assign(childEnv, env)
   const proc: ChildProcess = spawn(process.execPath, [entry], {
     cwd: dir,
     env: childEnv,
@@ -117,7 +127,9 @@ export class Person {
   }
 
   async req(pathname: string, init: RequestInit & { composes?: boolean } = {}): Promise<Response> {
-    const headers = new Headers({ 'Content-Type': 'application/json', Cookie: this.cookie() })
+    /* the server's own origin, as a page of it sends: a production server's auth refuses a request with cookies and
+       no origin */
+    const headers = new Headers({ 'Content-Type': 'application/json', Cookie: this.cookie(), Origin: this.doop.base })
     new Headers(init.headers).forEach((value, name) => headers.set(name, value))
     /* the header by which the editor says it composes frames itself (Doop's COMPOSES_HEADER) */
     if (init.composes) headers.set('x-doop-composes-frames', '1')
