@@ -1,0 +1,39 @@
+{
+  "name": "doop-integration-l10n",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Localisation for Doop: flip a page, a frame or a layer between languages without writing the frame.",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --project unit",
+    "test:e2e": "vitest run --project e2e",
+    "test:all": "vitest run",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "migrations": "drizzle-kit generate"
+  },
+  "devDependencies": {
+    "@doop-design/integration-api": "file:../doop/integration-api/dist",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@types/express": "5.0.6",
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/ws": "8.18.2",
+    "drizzle-kit": "0.31.11",
+    "drizzle-orm": "0.45.4",
+    "esbuild": "0.28.2",
+    "parse5": "8.0.1",
+    "prettier": "3.10.1",
+    "react": "19.3.1",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2",
+    "ws": "8.23.1",
+    "zod": "3.25.76"
+  }
+}
