@@ -57,6 +57,17 @@ export const tables = ({ pgTable, text, jsonb, boolean, bigint, primaryKey, inde
     },
     (t) => [primaryKey({ columns: [t.frameId, t.elementId] }), index('l10n_shown_canvas').on(t.canvasId)],
   ),
+  /** a deleted frame whose rows are kept for an undo to bring back (`onFramesCopied` with `restore`), pruned after
+   *  `KEEP_DELETED_MS` */
+  deleted: pgTable(
+    'l10n_deleted',
+    {
+      frameId: text('frame_id').primaryKey(),
+      canvasId: text('canvas_id').notNull(),
+      deletedAt: bigint('deleted_at', { mode: 'number' }).notNull(),
+    },
+    (t) => [index('l10n_deleted_canvas').on(t.canvasId), index('l10n_deleted_at').on(t.deletedAt)],
+  ),
 })
 
 export type Tables = ReturnType<typeof tables>

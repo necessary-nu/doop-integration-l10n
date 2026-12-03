@@ -522,13 +522,118 @@ describe('exchanging files', () => {
   })
 })
 
+/** What a frame keeps, without what is particular to its copy: its units and strings (by element id), and flips. */
+function kept(frame: FrameState | undefined) {
+  if (!frame) return undefined
+  const units = Object.fromEntries(Object.entries(frame.units).map(([id, unit]) => [id, unit.sourceHtml]))
+  const strings = Object.fromEntries(
+    Object.entries(frame.strings).map(([id, byLanguage]) => [
+      id,
+      Object.fromEntries(Object.entries(byLanguage).map(([language, string]) => [language, string.html])),
+    ]),
+  )
+  return { shown: frame.shown, layers: frame.layers, units, strings }
+}
+
+describe('frames made from others', () => {
+  let pageCopy: Frame
+
+  beforeAll(async () => {
+    await owner.json('PUT', l10n('/shown'), { frameId: home.id, language: 'fr' })
+  })
+
+  it('keeps the translations of a duplicated page’s frames, and their flips', async () => {
+    const pageId = (await frameAs(home.id, true)).pageId ?? `${canvasId}:page1`
+    const copy = await owner.json<{ frames: Frame[] }>(
+      'POST',
+      `/api/canvases/${canvasId}/pages/${encodeURIComponent(pageId)}/duplicate`,
+    )
+    pageCopy = copy.frames.find((frame) => frame.name === 'Home')!
+    const source = kept((await state()).frames[home.id])
+    expect(source!.shown).toBe('fr')
+    await eventually(async () => expect(kept((await state()).frames[pageCopy.id])).toEqual(source))
+    expect((await frameAs(pageCopy.id, false)).html).toContain('Salut <b>le monde</b>')
+  })
+
+  it('keeps the translations and languages of a duplicated canvas', async () => {
+    const copy = await owner.json<{ id: string; frames: Frame[] }>('POST', `/api/canvases/${canvasId}/duplicate`)
+    const before = await state()
+    await eventually(async () => {
+      const after = await owner.json<CanvasState>('GET', `/api/canvases/${copy.id}/l10n`)
+      expect(after.languages).toEqual(before.languages)
+      const originals = (await owner.json<{ frames: Frame[] }>('GET', `/api/canvases/${canvasId}`)).frames
+      for (const frame of copy.frames) {
+        const original = originals.find((candidate) => candidate.name === frame.name && before.frames[candidate.id])
+        if (original) expect(kept(after.frames[frame.id])).toEqual(kept(before.frames[original.id]))
+      }
+      expect(Object.keys(after.frames).length).toBeGreaterThan(0)
+    })
+  })
+
+  it('copies a frame’s translations to its duplicate (⌘D) or a paste', async () => {
+    const source = await frameAs(home.id, true)
+    const duplicate = await owner.json<Frame>('POST', `/api/canvases/${canvasId}/frames`, {
+      name: 'Home copy',
+      html: source.html,
+      copiedFrom: { frameId: home.id, reason: 'frame' },
+    })
+    const expected = kept((await state()).frames[home.id])
+    await eventually(async () => expect(kept((await state()).frames[duplicate.id])).toEqual(expected))
+    /* a frame made with nothing to say where it came from is new: it keeps nothing */
+    const fresh = await owner.json<Frame>('POST', `/api/canvases/${canvasId}/frames`, {
+      name: 'New',
+      html: source.html,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect((await state()).frames[fresh.id]).toBeUndefined()
+  })
+
+  it('keeps a deleted frame’s translations for the editor’s undo to bring back', async () => {
+    const watching = await Room.join(owner, canvasId, true)
+    try {
+      const expected = kept((await state()).frames[pageCopy.id])
+      const deleted = await frameAs(pageCopy.id, true)
+      const from = watching.messages.length
+      expect((await owner.send('DELETE', `/api/frames/${pageCopy.id}`)).status).toBe(200)
+      await watching.next(
+        (message) =>
+          message.type === 'integration' &&
+          JSON.stringify(message.payload) === JSON.stringify({ type: 'frames', frames: { [pageCopy.id]: null } }),
+        from,
+      )
+      expect((await state()).frames[pageCopy.id]).toBeUndefined()
+
+      /* the editor's undo: the frame again, under a new id, naming the deleted one */
+      const { id: _id, canvasId: _canvas, updatedAt: _at, approval: _approval, ...again } = deleted
+      const restored = await owner.json<Frame>('POST', `/api/canvases/${canvasId}/frames`, {
+        ...again,
+        copiedFrom: { frameId: pageCopy.id, reason: 'restore' },
+      })
+      expect(restored.id).not.toBe(pageCopy.id)
+      await eventually(async () => expect(kept((await state()).frames[restored.id])).toEqual(expected))
+      expect((await frameAs(restored.id, false)).html).toContain('Salut <b>le monde</b>')
+      /* a second claim on the same deletion makes a new frame */
+      const twice = await owner.json<Frame>('POST', `/api/canvases/${canvasId}/frames`, {
+        ...again,
+        copiedFrom: { frameId: pageCopy.id, reason: 'restore' },
+      })
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      expect((await state()).frames[twice.id]).toBeUndefined()
+    } finally {
+      watching.close()
+    }
+  })
+})
+
 describe('deleting', () => {
   let doomed: string
 
-  it('drops a deleted frame’s rows, and tells the room', async () => {
+  it('tells the room a deleted frame holds nothing', async () => {
     const watching = await Room.join(owner, canvasId, true)
     try {
-      const pricing = Object.keys((await state()).frames).find((id) => id !== home.id)!
+      const pricing = (await owner.json<{ frames: Frame[] }>('GET', `/api/canvases/${canvasId}`)).frames.find(
+        (frame) => frame.name === 'Pricing',
+      )!.id
       const from = watching.messages.length
       expect((await owner.send('DELETE', `/api/frames/${pricing}`)).status).toBe(200)
       const told = await watching.next(
@@ -577,8 +682,8 @@ describe('deleting', () => {
     const db = new PGlite(path.join(doop.dir, 'data', 'pg'))
     try {
       const migrations = await db.query<{ hash: string }>('select hash from drizzle.__integration_l10n')
-      expect(migrations.rows).toHaveLength(1)
-      for (const table of ['l10n_languages', 'l10n_units', 'l10n_strings', 'l10n_shown']) {
+      expect(migrations.rows).toHaveLength(2)
+      for (const table of ['l10n_languages', 'l10n_units', 'l10n_strings', 'l10n_shown', 'l10n_deleted']) {
         const gone = await db.query<{ n: number }>(`select count(*)::int as n from ${table} where canvas_id = $1`, [
           doomed,
         ])

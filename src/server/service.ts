@@ -1,4 +1,4 @@
-import type { Canvas, Frame, IntegrationServerApi } from '@doop-design/integration-api/server'
+import type { Canvas, Frame, IntegrationServerApi, ServerExtension } from '@doop-design/integration-api/server'
 import type { Tables } from '../tables.ts'
 import { fittingTranslations, unitSources } from '../shared/compose.ts'
 import { exportedFile, exportedStrings, importedStrings, type ExchangeFormat } from '../shared/exchange.ts'
@@ -70,10 +70,16 @@ export interface StringRefusal {
 /** The render key of a frame: its translations and flips. */
 export const frameKey = (frameId: string) => `frame:${frameId}`
 
+/** What Doop tells `onFramesCopied`: new frames, each beside the frame it was made from, and why. */
+export type FramesCopied = Parameters<NonNullable<ServerExtension['onFramesCopied']>>[0]
+
+/** How long a deleted frame's rows are kept, for the editor's undo to bring the frame back with its translations. */
+export const KEEP_DELETED_MS = 24 * 60 * 60 * 1000
+
 export type Service = ReturnType<typeof createService>
 
 export function createService(doop: IntegrationServerApi, t: Tables, data: Data) {
-  const { and, eq, inArray, ne, notInArray, or, sql } = doop.drizzle.orm
+  const { and, eq, inArray, lt, ne, notInArray, or, sql } = doop.drizzle.orm
 
   /** Read the frames back, tell everyone what changed, and answer their states. */
   async function publish(
@@ -137,7 +143,6 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
 
   /** The element ids `picks` name, stamped where they wear none. Answers the picks it could not find. */
   async function idsOf(
-    canvasId: string,
     frame: Frame,
     picks: readonly UnitPick[],
     by: string,
@@ -153,15 +158,15 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       if (stamped) ids.push(stamped.id)
       else lost.push(pick!)
     } else if (bySelector.length) {
-      /* many at once: one annotation write, every stamp in it */
-      const result = await doop.runCanvasWrite(canvasId, {
-        type: 'stamp-element-ids',
-        frameId: frame.id,
-        selectors: bySelector.map((pick) => pick.selector),
-      })
+      /* many at once: one annotation write, every stamp in it, durable before it answers */
+      const result = await doop.ensureElementIds(
+        frame.id,
+        bySelector.map((pick) => pick.selector),
+        by,
+      )
       if (!result) throw new Refusal('the frame is being written into: try again once it is done', 409)
-      result.stamps.forEach((stamp, i) => {
-        if ('id' in stamp) ids.push(stamp.id)
+      result.ids.forEach((id, i) => {
+        if (id !== null) ids.push(id)
         else lost.push(bySelector[i]!)
       })
     }
@@ -216,7 +221,7 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       const fresh = picks.filter((pick) => !('elementId' in pick) || !existing.has(pick.elementId))
       if (existing.size + fresh.length > MAX_UNITS_PER_FRAME)
         throw new Refusal(`a frame holds at most ${MAX_UNITS_PER_FRAME} translatable elements`)
-      const { ids, lost } = await idsOf(canvas.id, frame, fresh, by)
+      const { ids, lost } = await idsOf(frame, fresh, by)
       const skipped = lost.map((pick) => ({ pick, reason: 'the element is not in the frame’s saved HTML' }))
       const html = doop.getFrame(frameId)?.html ?? ''
       const sources = unitSources(html, ids)
@@ -516,21 +521,130 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
     },
 
     /** A frame was deleted: its rows go. */
+    /** A frame was deleted: its rows are kept a while (`KEEP_DELETED_MS`) for an undo that brings it back, and the
+     *  room hears it holds nothing. Rows kept longer than that go. */
     async frameDeleted(canvasId: string, frameId: string): Promise<void> {
-      const removed = await Promise.all(
+      const held = await Promise.all(
         [t.units, t.strings, t.shown].map((table) =>
-          doop.db.delete(table).where(eq(table.frameId, frameId)).returning({ frameId: table.frameId }),
+          doop.db.select({ frameId: table.frameId }).from(table).where(eq(table.frameId, frameId)).limit(1),
         ),
       )
       data.forget(frameId)
-      if (removed.some((rows) => rows.length)) say(canvasId, { type: 'frames', frames: { [frameId]: null } })
+      if (held.some((rows) => rows.length)) {
+        const deletedAt = Date.now()
+        await doop.db
+          .insert(t.deleted)
+          .values({ frameId, canvasId, deletedAt })
+          .onConflictDoUpdate({ target: t.deleted.frameId, set: { canvasId, deletedAt } })
+        say(canvasId, { type: 'frames', frames: { [frameId]: null } })
+      }
+      await prune()
+    },
+
+    /**
+     * New frames made from others (Doop's `onFramesCopied`). Element ids survive every copy, so a unit, its strings
+     * and the flips follow as `(to.frameId, elementId)`:
+     *  - `restore`, the editor's undo of a deletion: the deleted frame's rows move to the new frame;
+     *  - `page`, `canvas`, `frame` (⌘D, a paste): they are copied, attributed as they were;
+     *  - `community`, a gallery copy made by someone who may not open the source: copied too, since the translations
+     *    are part of the published design (its renders show them), attributed to the copy's author, as Doop
+     *    attributes the copied canvas's tokens and guidelines.
+     * A canvas with no languages takes the source canvas's, so what was copied shows; a flip to a language the
+     * destination does not have is dropped. Each destination frame is published once.
+     */
+    async framesCopied({ reason, frames }: FramesCopied): Promise<void> {
+      const touched = new Map<string, string[]>()
+      const adopted = new Set<string>()
+      for (const { from, to } of frames) {
+        if (reason === 'restore') await moveRows(from.frameId, to)
+        else {
+          if (from.canvasId !== to.canvasId && !adopted.has(to.canvasId) && (await adoptLanguages(from, to)))
+            adopted.add(to.canvasId)
+          const by = reason === 'canvas' || reason === 'community' ? doop.getFrame(to.frameId)?.updatedBy : undefined
+          await copyRows(from.frameId, to, by)
+        }
+        touched.set(to.canvasId, [...(touched.get(to.canvasId) ?? []), to.frameId])
+      }
+      for (const [canvasId, frameIds] of touched)
+        await publish(canvasId, frameIds, { languages: adopted.has(canvasId) })
     },
 
     async canvasDeleted(canvasId: string): Promise<void> {
-      for (const table of [t.units, t.strings, t.shown, t.languages])
+      for (const table of [t.units, t.strings, t.shown, t.languages, t.deleted])
         await doop.db.delete(table).where(eq(table.canvasId, canvasId))
       data.forgetCanvas(canvasId)
     },
+  }
+
+  /** The rows of frames deleted longer ago than `KEEP_DELETED_MS`, gone. */
+  async function prune(): Promise<void> {
+    const expired = await doop.db
+      .delete(t.deleted)
+      .where(lt(t.deleted.deletedAt, Date.now() - KEEP_DELETED_MS))
+      .returning({ frameId: t.deleted.frameId })
+    const ids = expired.map((row) => row.frameId)
+    for (let at = 0; at < ids.length; at += 500)
+      for (const table of [t.units, t.strings, t.shown])
+        await doop.db.delete(table).where(inArray(table.frameId, ids.slice(at, at + 500)))
+  }
+
+  /** A deleted frame's rows, now the restored frame's. */
+  async function moveRows(fromFrameId: string, to: { canvasId: string; frameId: string }): Promise<void> {
+    for (const table of [t.units, t.strings, t.shown])
+      await doop.db
+        .update(table)
+        .set({ frameId: to.frameId, canvasId: to.canvasId })
+        .where(eq(table.frameId, fromFrameId))
+    await doop.db.delete(t.deleted).where(eq(t.deleted.frameId, fromFrameId))
+    data.forget(fromFrameId)
+  }
+
+  /** The source canvas's languages for a canvas that has none. Answers whether it took them. */
+  async function adoptLanguages(from: { canvasId: string }, to: { canvasId: string }): Promise<boolean> {
+    const [source] = await doop.db.select().from(t.languages).where(eq(t.languages.canvasId, from.canvasId))
+    if (!source) return false
+    const taken = await doop.db
+      .insert(t.languages)
+      .values({ ...source, canvasId: to.canvasId, updatedAt: Date.now() })
+      .onConflictDoNothing()
+      .returning({ canvasId: t.languages.canvasId })
+    return taken.length > 0
+  }
+
+  /** A frame's rows copied to another frame; `by` names who the copies are attributed to, when not their authors. */
+  async function copyRows(
+    fromFrameId: string,
+    to: { canvasId: string; frameId: string },
+    by: string | undefined,
+  ): Promise<void> {
+    const [units, strings, shown, [languages]] = await Promise.all([
+      doop.db.select().from(t.units).where(eq(t.units.frameId, fromFrameId)),
+      doop.db.select().from(t.strings).where(eq(t.strings.frameId, fromFrameId)),
+      doop.db.select().from(t.shown).where(eq(t.shown.frameId, fromFrameId)),
+      doop.db.select().from(t.languages).where(eq(t.languages.canvasId, to.canvasId)),
+    ])
+    const place = { canvasId: to.canvasId, frameId: to.frameId }
+    if (units.length)
+      await doop.db
+        .insert(t.units)
+        .values(units.map((row) => ({ ...row, ...place, ...(by ? { createdBy: by } : {}) })))
+        .onConflictDoNothing()
+    if (strings.length)
+      await doop.db
+        .insert(t.strings)
+        .values(strings.map((row) => ({ ...row, ...place, ...(by ? { updatedBy: by } : {}) })))
+        .onConflictDoNothing()
+    /* a flip shows a language the destination has: a frame one of its targets, a layer its source too */
+    const shows = shown.filter((row) =>
+      languages
+        ? languages.targets.includes(row.language) || (row.elementId !== '' && row.language === languages.source)
+        : false,
+    )
+    if (shows.length)
+      await doop.db
+        .insert(t.shown)
+        .values(shows.map((row) => ({ ...row, ...place })))
+        .onConflictDoNothing()
   }
 }
 

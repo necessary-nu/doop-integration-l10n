@@ -8,9 +8,17 @@ import { Refusal, type Service, type UnitPick } from './service.ts'
 
 /**
  * The canvas routes, at `/api/canvases/:id/l10n/…`, behind Doop's session gate: reads need view access, everything
- * else edit access. Doop loads the canvas's frames before any of them runs, so a handler reads frame HTML from the
- * canvas it is handed. Bodies are checked with Doop's zod; a refusal answers `{ error }` with its status.
+ * else edit access. Doop reads the canvas's frame HTML into memory before a route runs, so a handler reads it from
+ * the canvas it is handed, except for the routes in `HTML_FREE_ROUTES`, which read only the package's rows and the
+ * frames' names. Bodies are checked with Doop's zod; a refusal answers `{ error }` with its status.
  */
+
+/** The routes that read no frame HTML (`ServerExtension.htmlFreeCanvasRoutes`): the state and the export, which a
+ *  large canvas would otherwise have every page read for. The writing routes compare translations with the frame. */
+export const HTML_FREE_ROUTES: readonly (readonly [method: string, path: RegExp])[] = [
+  ['GET', /^\/$/],
+  ['GET', /^\/export$/],
+]
 export function canvasRoutes(
   doop: IntegrationServerApi,
   data: Data,
