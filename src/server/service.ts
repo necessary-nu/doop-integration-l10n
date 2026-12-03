@@ -20,6 +20,7 @@ import {
   type FrameState,
   type Languages,
   type RoomMessage,
+  type UnitState,
 } from '../shared/model.ts'
 import type { Data } from './data.ts'
 
@@ -116,9 +117,16 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
     return languages
   }
 
-  async function unitsOf(frameId: string): Promise<Map<string, { sourceHash: string; missing: boolean }>> {
+  async function unitsOf(
+    frameId: string,
+  ): Promise<Map<string, Pick<UnitState, 'sourceHtml' | 'sourceHash' | 'missing'>>> {
     const rows = await doop.db
-      .select({ elementId: t.units.elementId, sourceHash: t.units.sourceHash, missing: t.units.missing })
+      .select({
+        elementId: t.units.elementId,
+        sourceHtml: t.units.sourceHtml,
+        sourceHash: t.units.sourceHash,
+        missing: t.units.missing,
+      })
       .from(t.units)
       .where(eq(t.units.frameId, frameId))
     return new Map(rows.map((row) => [row.elementId, row]))
@@ -209,6 +217,7 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       const skipped = lost.map((pick) => ({ pick, reason: 'the element is not in the frame’s saved HTML' }))
       const html = doop.getFrame(frameId)?.html ?? ''
       const sources = unitSources(html, ids)
+      const worn = elementIdsIn(html)
       const now = Date.now()
       const rows = [...new Set(ids)].flatMap((elementId) => {
         const source = sources.get(elementId)
@@ -227,7 +236,9 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
           ]
         skipped.push({
           pick: { elementId },
-          reason: 'the element cannot hold a translation (no content, or no end tag)',
+          reason: worn.has(elementId)
+            ? 'the element cannot hold a translation (no content, or no end tag)'
+            : 'no element in the frame wears that id',
         })
         return []
       })
@@ -279,7 +290,9 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       const languages = await languagesOf(canvas.id)
       const refused: StringRefusal[] = []
       const byFrame = new Map<string, StringInput[]>()
-      for (const input of inputs) {
+      /* one translation per element and language: the last one given */
+      const last = new Map(inputs.map((input) => [`${input.frameId}/${input.elementId}/${input.language}`, input]))
+      for (const input of last.values()) {
         const refuse = (reason: string) => refused.push({ ...input, reason })
         if (!languages.targets.includes(input.language))
           refuse(`${input.language} is not one of the canvas’s target languages (${languages.targets.join(', ')})`)
@@ -402,12 +415,13 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
             await doop.db
               .insert(t.shown)
               .values(frameIds.map((frameId) => ({ canvasId: canvas.id, frameId, elementId: '', language })))
+              .onConflictDoUpdate({ target: [t.shown.frameId, t.shown.elementId], set: { language } })
         }
         return publish(canvas.id, frameIds)
       }
       const frame = frameOn(canvas, target.frameId)
       const elementId = target.elementId
-      if (!hasElement(frame.html, elementId)) throw new Refusal('no element wears that id in the frame', 404)
+      if (!elementIdsIn(frame.html).has(elementId)) throw new Refusal('no element wears that id in the frame', 404)
       const where = and(
         eq(t.shown.canvasId, canvas.id),
         eq(t.shown.frameId, frame.id),
@@ -415,7 +429,10 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       )
       await doop.db.delete(t.shown).where(where)
       if (language !== null)
-        await doop.db.insert(t.shown).values({ canvasId: canvas.id, frameId: frame.id, elementId, language })
+        await doop.db
+          .insert(t.shown)
+          .values({ canvasId: canvas.id, frameId: frame.id, elementId, language })
+          .onConflictDoUpdate({ target: [t.shown.frameId, t.shown.elementId], set: { language } })
       return publish(canvas.id, [frame.id])
     },
 
@@ -445,7 +462,9 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
     /** A frame was written: each unit's source as the frame now has it, and which ones it lost. */
     async frameWritten(canvasId: string, frame: Frame): Promise<void> {
       const cached = data.cached(frame.id)
-      const known = cached ? cached.state.units : Object.fromEntries(await unitsOf(frame.id))
+      const known: Record<string, Pick<UnitState, 'sourceHtml' | 'sourceHash' | 'missing'>> = cached
+        ? cached.state.units
+        : Object.fromEntries(await unitsOf(frame.id))
       const ids = Object.keys(known)
       if (!ids.length) return
       let html: string
@@ -456,30 +475,32 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       }
       const sources = unitSources(html, ids)
       let changed = false
+      /* only the units whose source moved are written, each only if its row still says what memory did */
       for (const elementId of ids) {
+        const was = known[elementId]!
         const source = sources.get(elementId)
         const where = and(eq(t.units.frameId, frame.id), eq(t.units.elementId, elementId))
-        const updated = source
-          ? await doop.db
-              .update(t.units)
-              .set({ sourceHtml: source.html, sourceHash: source.hash, missing: false })
-              .where(
-                and(
-                  where,
-                  or(
-                    ne(t.units.sourceHtml, source.html),
-                    ne(t.units.sourceHash, source.hash),
-                    eq(t.units.missing, true),
-                  ),
-                ),
-              )
-              .returning({ elementId: t.units.elementId })
-          : await doop.db
-              .update(t.units)
-              .set({ missing: true })
-              .where(and(where, eq(t.units.missing, false)))
-              .returning({ elementId: t.units.elementId })
-        if (updated.length) changed = true
+        if (!source) {
+          if (was.missing) continue
+          const updated = await doop.db
+            .update(t.units)
+            .set({ missing: true })
+            .where(and(where, eq(t.units.missing, false)))
+            .returning({ elementId: t.units.elementId })
+          changed ||= updated.length > 0
+        } else if (was.missing || was.sourceHtml !== source.html || was.sourceHash !== source.hash) {
+          const updated = await doop.db
+            .update(t.units)
+            .set({ sourceHtml: source.html, sourceHash: source.hash, missing: false })
+            .where(
+              and(
+                where,
+                or(ne(t.units.sourceHtml, source.html), ne(t.units.sourceHash, source.hash), eq(t.units.missing, true)),
+              ),
+            )
+            .returning({ elementId: t.units.elementId })
+          changed ||= updated.length > 0
+        }
       }
       if (changed) await publish(canvasId, [frame.id])
     },
@@ -517,7 +538,11 @@ function framesOfPage(canvas: Canvas, pageId: string): string[] {
   return canvas.frames.filter((frame) => (frame.pageId ?? firstPage) === pageId).map((frame) => frame.id)
 }
 
-function hasElement(html: string, elementId: string): boolean {
-  for (const element of walk(parseDocument(html))) if (attr(element, ELEMENT_ID) === elementId) return true
-  return false
+function elementIdsIn(html: string): Set<string> {
+  const ids = new Set<string>()
+  for (const element of walk(parseDocument(html))) {
+    const id = attr(element, ELEMENT_ID)
+    if (id !== undefined) ids.add(id)
+  }
+  return ids
 }

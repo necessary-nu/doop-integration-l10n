@@ -81,9 +81,11 @@ export function canvasRoutes(
     handle('edit', async (req, res, canvas) => {
       const { frameId, ...pick } = body(unitBody, req)
       const result = await service.addUnits(canvas, frameId, [pick as UnitPick], by(req))
-      const [elementId] = result.added
+      const [added] = result.added
+      const already = 'elementId' in pick && result.frame?.units[pick.elementId] ? pick.elementId : undefined
+      const elementId = added ?? already
       if (!elementId) throw new Refusal(result.skipped[0]?.reason ?? 'the element could not be made translatable', 409)
-      res.status(201).json({ elementId, frame: result.frame })
+      res.status(added ? 201 : 200).json({ elementId, frame: result.frame })
     }),
   )
 

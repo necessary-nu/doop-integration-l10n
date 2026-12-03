@@ -180,6 +180,10 @@ describe('translating a frame', () => {
       selector: 'body:nth-of-type(1) > table:nth-of-type(4)',
     })
     expect(lost.status).toBe(409)
+    const title = unitOf('Hello <b>world</b>')
+    const already = await owner.send('POST', l10n('/units'), { frameId: home.id, elementId: title })
+    expect(already.status).toBe(200)
+    expect(((await already.json()) as { elementId: string }).elementId).toBe(title)
   })
 
   it('writes translations, refusing one whose markup cannot sit in its element', async () => {
@@ -194,7 +198,19 @@ describe('translating a frame', () => {
     expect(blocked.status).toBe(409)
     expect(((await blocked.json()) as { error: string }).error).toContain('does not fit')
     expect((await put(unitOf('Pricing'), 'es', 'Precios')).status).toBe(409)
+    /* the same element and language twice in one import: the last one counts */
+    const twice = await owner.json<{ imported: number; refused: unknown[] }>('POST', l10n('/import'), {
+      format: 'json',
+      content: JSON.stringify({
+        units: [
+          { frameId: home.id, elementId: unitOf('About'), translations: { fr: 'À propos (brouillon)' } },
+          { frameId: home.id, elementId: unitOf('About'), translations: { fr: 'À propos' } },
+        ],
+      }),
+    })
+    expect(twice).toEqual({ imported: 1, refused: [] })
     const strings = (await frameState(home.id)).strings
+    expect(strings[unitOf('About')]!.fr!.html).toBe('À propos')
     expect(strings[unitOf('Hello <b>world</b>')]!.fr).toMatchObject({
       html: 'Bonjour <b>le monde</b>',
       outdated: false,
