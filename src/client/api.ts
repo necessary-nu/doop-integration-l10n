@@ -1,4 +1,4 @@
-import { ApiError, canvasIntegrationFetch } from '@doop-design/integration-api'
+import { ApiError, canvasIntegrationFetch, canvasIntegrationFetchResponse } from '@doop-design/integration-api'
 import type { ExchangeFormat } from '../shared/exchange.ts'
 import type { FrameState, Languages } from '../shared/model.ts'
 import { roomStore } from './store.ts'
@@ -105,9 +105,7 @@ export async function importStrings(
 export async function downloadStrings(canvasId: string, format: ExchangeFormat, languages?: string[]): Promise<void> {
   const query = new URLSearchParams({ format })
   if (languages?.length) query.set('language', languages.join(','))
-  const url = `/api/canvases/${encodeURIComponent(canvasId)}/${ID}/export?${query}`
-  const res = await fetch(url, { headers: { 'x-doop-composes-frames': '1' } })
-  if (!res.ok) throw new ApiError(res.status, await res.text())
+  const res = await canvasIntegrationFetchResponse(canvasId, ID, `/export?${query}`)
   const name =
     /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ??
     `strings.${format === 'xliff' ? 'xlf' : 'json'}`

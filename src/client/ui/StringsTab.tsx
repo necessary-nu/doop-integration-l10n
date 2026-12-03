@@ -288,10 +288,7 @@ function Exchange({ canvasId, into, canEdit }: { canvasId: string; into: string 
 
 export const stringsTab: IntegrationLayersTab = {
   id: 'strings',
-  /* read as the panel renders, so the tab follows a change of interface language */
-  get label() {
-    return tr('stringsTab')
-  },
+  label: () => tr('stringsTab'),
   icon: <LanguagesGlyph />,
   Panel: StringsPanel,
 }

@@ -218,18 +218,6 @@ export async function changeLanguages(next: Languages): Promise<boolean> {
 
 /* ---- a person's edit of a translation, in the frame ---- */
 
-/** Saves of one translation closer together than this are one undo step, as Doop coalesces a typing run. */
-const COALESCE_MS = 1500
-
-interface Burst {
-  key: string
-  before: string | undefined
-  after: string
-  at: number
-}
-
-/** The newest edit step, while further saves of the same text may still join it. */
-let burst: Burst | null = null
 /** The content each translation's save in flight carries, by `frame/element/language`. */
 const inflight = new Map<string, string>()
 /** Saves of one translation, one after another, so the last one typed is the one that stays. */
@@ -275,24 +263,15 @@ async function saveEdit(canvasId: string, frameId: string, edit: EditedUnit, key
   } finally {
     if (inflight.get(key) === hash) inflight.delete(key)
   }
-  const now = Date.now()
-  if (burst?.key === key && now - burst.at < COALESCE_MS) {
-    burst.after = html
-    burst.at = now
-    return
-  }
-  const step: Burst = { key, before, after: html, at: now }
-  burst = step
   const write = (value: string | undefined) =>
     value === undefined
       ? deleteString(canvasId, frameId, elementId, language)
       : putString(canvasId, frameId, elementId, language, value)
+  /* saves of one translation in a typing run are one step, undone back to before the run */
   recordIntegration({
     label: tr('editLabel', { language: languageName(language) }),
-    undo: () => {
-      if (burst === step) burst = null
-      return write(step.before)
-    },
-    redo: () => write(step.after),
+    coalesce: { integration: 'l10n', key },
+    undo: () => write(before),
+    redo: () => write(html),
   })
 }

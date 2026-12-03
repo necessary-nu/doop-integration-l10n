@@ -1,6 +1,5 @@
 import { Button, IconButton, PropertySection, type ElementSectionProps } from '@doop-design/integration-api'
 import { makeTranslatable, stopTranslating } from '../edits.ts'
-import { elementIdAt } from '../elements.ts'
 import { useCanEdit, useCanvasState } from '../hooks.ts'
 import { useT } from '../i18n.ts'
 import { plainText } from '../status.ts'
@@ -9,11 +8,10 @@ import { CloseGlyph } from './glyphs.tsx'
 
 /** The picked layer's translations, in the element panel: its source, and each target language's text to edit, with
  *  how it stands. A layer that is not translatable yet offers to become one. */
-export function ElementSection({ frame, selector }: ElementSectionProps) {
+export function ElementSection({ frame, selector, elementId }: ElementSectionProps) {
   const t = useT()
   const state = useCanvasState()
   const canEdit = useCanEdit()
-  const elementId = elementIdAt(frame.id, frame.html, selector)
   const frameState = state?.frames[frame.id]
   const unit = elementId ? frameState?.units[elementId] : undefined
   const languages = state?.languages

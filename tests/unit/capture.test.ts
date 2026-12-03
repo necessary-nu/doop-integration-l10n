@@ -19,7 +19,12 @@ const api = vi.hoisted(() => {
   return {
     ApiError,
     canEdit: true,
-    steps: [] as Array<{ label?: string; undo(): Promise<unknown>; redo(): Promise<unknown> }>,
+    steps: [] as Array<{
+      label?: string
+      coalesce?: { integration: string; key: string }
+      undo(): Promise<unknown>
+      redo(): Promise<unknown>
+    }>,
     toasts: [] as string[],
     requests: [] as Array<{ method: string; path: string; body?: Record<string, string> }>,
     refuse: null as string | null,
@@ -120,21 +125,21 @@ describe('captureEdits', () => {
     expect(api.requests.at(-1)!.body!.html).toBe('Hallo du')
   })
 
-  it('makes one step of saves close together, undone to the text before the first', async () => {
+  it('names every save of one translation as one run, so Doop makes a typing run one step', async () => {
     captureEdits('home', edited('Hallo d'))
     await settled()
     captureEdits('home', edited('Hallo du da'))
     await settled()
     expect(api.requests.map((request) => request.body!.html)).toEqual(['Hallo d', 'Hallo du da'])
-    expect(api.steps).toHaveLength(1)
+    expect(api.steps.map((step) => step.coalesce)).toEqual([
+      { integration: 'l10n', key: 'home/title0/de' },
+      { integration: 'l10n', key: 'home/title0/de' },
+    ])
+    /* Doop keeps the first change's undo, back to before the run, and the last one's redo */
     await api.steps[0]!.undo()
     expect(api.requests.at(-1)!.body!.html).toBe('Hallo')
-    await api.steps[0]!.redo()
+    await api.steps[1]!.redo()
     expect(api.requests.at(-1)!.body!.html).toBe('Hallo du da')
-    /* typed after the undo, a new step */
-    captureEdits('home', edited('Servus'))
-    await settled()
-    expect(api.steps).toHaveLength(2)
   })
 
   it('sends nothing for a document whose translations are as stored, or for someone who may not edit', async () => {

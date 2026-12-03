@@ -1,13 +1,9 @@
-import { useStore, type ElementMarker } from '@doop-design/integration-api'
+import { onFrameShown, useStore, type ElementMarker } from '@doop-design/integration-api'
 import { useEffect, useMemo } from 'react'
 import { useCanvasState } from '../hooks.ts'
 import { useLanguageName, useT } from '../i18n.ts'
 import { forget, measure, useOverflow } from '../overflow.ts'
 import { showing } from '../status.ts'
-
-/** When to ask a flipped frame's runtime whether its translations fit, after the frame or its translations change:
- *  the composed document reaches the runtime on its own schedule, and web fonts load after it. */
-const MEASURE_AFTER_MS = [150, 600, 1500]
 
 /**
  * The markers on a frame's elements while it shows another language: a translation that overflows its box, one
@@ -19,7 +15,6 @@ export function useMarkers(frameId: string): readonly ElementMarker[] {
   const state = useCanvasState()
   const frameState = state?.frames[frameId]
   const languages = state?.languages ?? null
-  const html = useStore((s) => s.canvas?.frames.find((frame) => frame.id === frameId)?.html)
   const size = useStore((s) => {
     const frame = s.canvas?.frames.find((candidate) => candidate.id === frameId)
     return frame ? `${frame.width}x${frame.height}` : ''
@@ -30,12 +25,15 @@ export function useMarkers(frameId: string): readonly ElementMarker[] {
     .map((unit) => unit.elementId)
     .join(' ')
 
+  /* measured now, at the frame's size, and each time its runtime shows a new document: a new version of the frame,
+     or the same one composed again with other translations */
   useEffect(() => {
     if (!translated) return forget(frameId)
     const ids = translated.split(' ')
-    const timers = MEASURE_AFTER_MS.map((ms) => setTimeout(() => void measure(frameId, ids), ms))
-    return () => timers.forEach(clearTimeout)
-  }, [frameId, translated, frameState, html, size])
+    const remeasure = () => void measure(frameId, ids)
+    remeasure()
+    return onFrameShown(frameId, remeasure)
+  }, [frameId, translated, size])
 
   const overflow = useOverflow(frameId)
   return useMemo(() => {
