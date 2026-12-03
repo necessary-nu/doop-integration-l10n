@@ -198,6 +198,24 @@ describe('translating a frame', () => {
     expect(blocked.status).toBe(409)
     expect(((await blocked.json()) as { error: string }).error).toContain('does not fit')
     expect((await put(unitOf('Pricing'), 'es', 'Precios')).status).toBe(409)
+    /* a file carried in a translation is refused, as frame writes refuse it */
+    const inline = await put(unitOf('Pricing'), 'fr', 'Tarifs <img src="data:image/png;base64,iVBORw0KGgo=">')
+    expect(inline.status).toBe(422)
+    expect(((await inline.json()) as { error: string }).error).toContain('inline data (image/png)')
+    const embedded = await owner.json<{ imported: number; refused: Array<{ reason: string }> }>(
+      'POST',
+      l10n('/import'),
+      {
+        format: 'json',
+        content: JSON.stringify({
+          units: [
+            { frameId: home.id, elementId: unitOf('Pricing'), translations: { fr: `Tarifs ${'QUJD'.repeat(1100)}` } },
+          ],
+        }),
+      },
+    )
+    expect(embedded.imported).toBe(0)
+    expect(embedded.refused[0]!.reason).toContain('inline data (base64)')
     /* the same element and language twice in one import: the last one counts */
     const twice = await owner.json<{ imported: number; refused: unknown[] }>('POST', l10n('/import'), {
       format: 'json',
@@ -400,6 +418,22 @@ describe('an agent over MCP', () => {
       })),
     })
     expect(written).toEqual({ written: units.length, refused: [] })
+    await expect(
+      tool('set_translation', {
+        canvas_id: canvasId,
+        language: 'de',
+        translations: [
+          {
+            frame_id: pricing.id,
+            element_id: units[0]!.element_id,
+            html: 'Tarife <img src="data:image/gif;base64,R0lGOD">',
+          },
+        ],
+      }),
+    ).resolves.toMatchObject({
+      written: 0,
+      refused: [expect.objectContaining({ reason: expect.stringContaining('inline data') })],
+    })
     const shown = await tool<{ shown: Record<string, string | null> }>('show_language', {
       canvas_id: canvasId,
       frame_id: pricing.id,

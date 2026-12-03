@@ -2,6 +2,7 @@ import type { Canvas, Frame, IntegrationServerApi } from '@doop-design/integrati
 import type { Tables } from '../tables.ts'
 import { fittingTranslations, unitSources } from '../shared/compose.ts'
 import { exportedFile, exportedStrings, importedStrings, type ExchangeFormat } from '../shared/exchange.ts'
+import { addedInlineData } from '../shared/inlineData.ts'
 import { textLeaves } from '../shared/leaves.ts'
 import {
   ELEMENT_ID,
@@ -62,6 +63,8 @@ export interface StringRefusal {
   elementId: string
   language: string
   reason: string
+  /** the status a route answers it with, when not the usual 404 or 409 */
+  status?: number
 }
 
 /** The render key of a frame: its translations and flips. */
@@ -315,9 +318,16 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
         const candidates: Array<StringInput & { normalised: string; source: string }> = []
         for (const input of frameInputs) {
           const source = sources.get(input.elementId)
+          const inline = source ? addedInlineData(input.html, source.html) : []
           if (!units.has(input.elementId))
             refused.push({ ...input, reason: 'that element is not translatable: make it translatable first' })
           else if (!source) refused.push({ ...input, reason: 'the element is not in the frame any more' })
+          else if (inline.length)
+            refused.push({
+              ...input,
+              reason: `a translation may not carry inline data (${inline.join(', ')}): upload the file as an asset and link it by URL, as frames do`,
+              status: 422,
+            })
           else
             candidates.push({
               ...input,

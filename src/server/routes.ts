@@ -109,7 +109,9 @@ export function canvasRoutes(
     handle('edit', async (req, res, canvas) => {
       const input = body(stringBody, req)
       const { refused, frames } = await service.setStrings(canvas, [input], by(req))
-      if (refused[0]) throw new Refusal(refused[0].reason, refused[0].reason.startsWith('no such') ? 404 : 409)
+      const [refusal] = refused
+      if (refusal)
+        throw new Refusal(refusal.reason, refusal.status ?? (refusal.reason.startsWith('no such') ? 404 : 409))
       res.json({ frame: frames[input.frameId] ?? null })
     }),
   )
