@@ -1,6 +1,6 @@
 import type { CanvasRouteHelpers, IntegrationServerApi } from '@doop-design/integration-api/server'
 import type { Request, Response, Router } from 'express'
-import type { ZodType, ZodTypeDef } from 'zod'
+import type { output, ZodType } from 'zod'
 import { ImportError } from '../shared/exchange.ts'
 import { LANGUAGE_TAG, MAX_STRING_CHARS } from '../shared/model.ts'
 import type { Data } from './data.ts'
@@ -63,7 +63,7 @@ export function canvasRoutes(
     }
 
   /** The body, parsed, or a 400 naming what is wrong with it. */
-  function body<T>(schema: ZodType<T, ZodTypeDef, unknown>, req: Request): T {
+  function body<Schema extends ZodType>(schema: Schema, req: Request): output<Schema> {
     const parsed = schema.safeParse(req.body)
     if (parsed.success) return parsed.data
     const issue = parsed.error.issues[0]
