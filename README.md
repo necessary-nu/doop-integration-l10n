@@ -23,7 +23,8 @@ The design as built is in [DESIGN.md](DESIGN.md).
 
 ## Requirements
 
-This package needs a Doop server with integration packages, from
+This package needs a Doop server with integration packages:
+[necessary-nu/doop#1](https://github.com/necessary-nu/doop/pull/1), branch
 [`feat/integration-packages`](https://github.com/necessary-nu/doop/tree/feat/integration-packages). The package
 manifest uses `apiVersion` 1.
 
