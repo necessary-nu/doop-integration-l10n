@@ -1,0 +1,523 @@
+import type { Canvas, Frame, IntegrationServerApi } from '@doop-design/integration-api/server'
+import type { Tables } from '../tables.ts'
+import { fittingTranslations, unitSources } from '../shared/compose.ts'
+import { exportedFile, exportedStrings, importedStrings, type ExchangeFormat } from '../shared/exchange.ts'
+import { textLeaves } from '../shared/leaves.ts'
+import {
+  ELEMENT_ID,
+  attr,
+  contentHash,
+  normaliseTranslation,
+  parseDocument,
+  walk,
+  type Element,
+} from '../shared/markup.ts'
+import {
+  LANGUAGE_TAG,
+  MAX_STRING_CHARS,
+  MAX_TARGETS,
+  MAX_UNITS_PER_FRAME,
+  type FrameState,
+  type Languages,
+  type RoomMessage,
+} from '../shared/model.ts'
+import type { Data } from './data.ts'
+
+/**
+ * Every write the package makes, from its routes and its MCP tools alike. Each one writes its rows, reads the frames
+ * it touched back into memory (`publish`), and then: retires the cached renders of the frames whose composition
+ * changed (`bumpRender`), sends those frames composed again to the clients that cannot compose (`restyle`), and tells
+ * the room the frames' new state (`broadcast`). Inside a request or a tool call the last two wait for its commit.
+ *
+ * A refusal is a `Refusal`, with the HTTP status a route answers it with.
+ */
+
+export class Refusal extends Error {
+  readonly status: number
+  constructor(message: string, status = 400) {
+    super(message)
+    this.status = status
+  }
+}
+
+/** Where a flip applies: a page's frames, one frame, or one layer of a frame. */
+export type FlipTarget = { pageId: string } | { frameId: string; elementId?: string }
+
+/** An element to make translatable: by the id it wears, or by its place in the frame's saved HTML (the editor's
+ *  selection), which Doop stamps an id into. `like` is the live element's excerpt, as `ensureElementId` takes it. */
+export type UnitPick = { elementId: string } | { selector: string; like?: string }
+
+export interface StringInput {
+  frameId: string
+  elementId: string
+  language: string
+  html: string
+  /** the hash of the source this translation was made against; the unit's current source when not given */
+  sourceHash?: string
+}
+
+export interface StringRefusal {
+  frameId: string
+  elementId: string
+  language: string
+  reason: string
+}
+
+/** The render key of a frame: its translations and flips. */
+export const frameKey = (frameId: string) => `frame:${frameId}`
+
+export type Service = ReturnType<typeof createService>
+
+export function createService(doop: IntegrationServerApi, t: Tables, data: Data) {
+  const { and, eq, inArray, ne, notInArray, or, sql } = doop.drizzle.orm
+
+  /** Read the frames back, tell everyone what changed, and answer their states. */
+  async function publish(
+    canvasId: string,
+    frameIds: Iterable<string>,
+    options: { languages?: boolean } = {},
+  ): Promise<Record<string, FrameState | null>> {
+    const ids = [...new Set(frameIds)]
+    const before = new Map<string, unknown>()
+    const onCanvas = (doop.getCanvas(canvasId)?.frames ?? []).map((frame) => frame.id)
+    /* a change of languages can change every frame's composition */
+    const watched = options.languages ? [...new Set([...ids, ...onCanvas.filter((id) => data.cached(id))])] : ids
+    for (const frameId of watched) before.set(frameId, JSON.stringify(data.frameData(canvasId, frameId) ?? null))
+    const states = await data.read(canvasId, ids, options.languages)
+    const changed = watched.filter(
+      (frameId) => JSON.stringify(data.frameData(canvasId, frameId) ?? null) !== before.get(frameId),
+    )
+    for (const frameId of changed) doop.bumpRender(canvasId, frameKey(frameId))
+    if (changed.length) doop.restyle(canvasId, changed)
+    const frames: Record<string, FrameState | null> = {}
+    for (const frameId of ids) {
+      const state = states.get(frameId) ?? data.cached(frameId)?.state
+      frames[frameId] = state && !isEmpty(state) ? state : null
+    }
+    if (options.languages) say(canvasId, { type: 'languages', languages: data.languagesOf(canvasId) ?? null })
+    if (ids.length) say(canvasId, { type: 'frames', frames })
+    return frames
+  }
+
+  function say(canvasId: string, message: RoomMessage) {
+    doop.broadcast(canvasId, message)
+  }
+
+  function frameOn(canvas: Canvas, frameId: string): Frame {
+    const frame = canvas.frames.find((candidate) => candidate.id === frameId)
+    if (!frame) throw new Refusal(`no frame ${frameId} on this canvas`, 404)
+    return frame
+  }
+
+  async function languagesOf(canvasId: string): Promise<Languages> {
+    await data.read(canvasId, [], true)
+    const languages = data.languagesOf(canvasId)
+    if (!languages) throw new Refusal('set the canvas’s languages first', 409)
+    return languages
+  }
+
+  async function unitsOf(frameId: string): Promise<Map<string, { sourceHash: string; missing: boolean }>> {
+    const rows = await doop.db
+      .select({ elementId: t.units.elementId, sourceHash: t.units.sourceHash, missing: t.units.missing })
+      .from(t.units)
+      .where(eq(t.units.frameId, frameId))
+    return new Map(rows.map((row) => [row.elementId, row]))
+  }
+
+  /** The element ids `picks` name, stamped where they wear none. Answers the picks it could not find. */
+  async function idsOf(
+    canvasId: string,
+    frame: Frame,
+    picks: readonly UnitPick[],
+    by: string,
+  ): Promise<{ ids: string[]; lost: UnitPick[] }> {
+    const ids: string[] = []
+    const lost: UnitPick[] = []
+    const bySelector = picks.filter((pick): pick is Extract<UnitPick, { selector: string }> => 'selector' in pick)
+    for (const pick of picks) if ('elementId' in pick) ids.push(pick.elementId)
+    if (bySelector.length === 1) {
+      /* one element, as the editor picks it: Doop's own stamp, durable before it answers */
+      const [pick] = bySelector
+      const stamped = await doop.ensureElementId(frame.id, pick!.selector, by, pick!.like)
+      if (stamped) ids.push(stamped.id)
+      else lost.push(pick!)
+    } else if (bySelector.length) {
+      /* many at once: one annotation write, every stamp in it */
+      const result = await doop.runCanvasWrite(canvasId, {
+        type: 'stamp-element-ids',
+        frameId: frame.id,
+        selectors: bySelector.map((pick) => pick.selector),
+      })
+      if (!result) throw new Refusal('the frame is being written into: try again once it is done', 409)
+      result.stamps.forEach((stamp, i) => {
+        if ('id' in stamp) ids.push(stamp.id)
+        else lost.push(bySelector[i]!)
+      })
+    }
+    return { ids, lost }
+  }
+
+  return {
+    publish,
+
+    async setLanguages(canvasId: string, input: Languages): Promise<Languages> {
+      const source = input.source.trim()
+      const targets = [...new Set(input.targets.map((language) => language.trim()))].filter(
+        (language) => language !== source,
+      )
+      for (const language of [source, ...targets])
+        if (!LANGUAGE_TAG.test(language)) throw new Refusal(`“${language}” is not a language tag (en, pt-BR, es-419)`)
+      if (targets.length > MAX_TARGETS) throw new Refusal(`at most ${MAX_TARGETS} target languages`)
+      await doop.db
+        .insert(t.languages)
+        .values({ canvasId, source, targets, updatedAt: Date.now() })
+        .onConflictDoUpdate({ target: t.languages.canvasId, set: { source, targets, updatedAt: Date.now() } })
+      /* a flip to a language the canvas no longer has, or a frame flipped to its source, shows nothing */
+      const dropped = await doop.db
+        .delete(t.shown)
+        .where(
+          and(
+            eq(t.shown.canvasId, canvasId),
+            or(
+              notInArray(t.shown.language, [source, ...targets]),
+              and(eq(t.shown.elementId, ''), eq(t.shown.language, source)),
+            ),
+          ),
+        )
+        .returning({ frameId: t.shown.frameId })
+      await publish(
+        canvasId,
+        dropped.map((row) => row.frameId),
+        { languages: true },
+      )
+      return { source, targets }
+    },
+
+    /** Make elements of a frame translatable. Answers the ids made units and the picks that were not. */
+    async addUnits(
+      canvas: Canvas,
+      frameId: string,
+      picks: readonly UnitPick[],
+      by: string,
+    ): Promise<{ added: string[]; skipped: Array<{ pick: UnitPick; reason: string }>; frame: FrameState | null }> {
+      const frame = frameOn(canvas, frameId)
+      const existing = await unitsOf(frameId)
+      const fresh = picks.filter((pick) => !('elementId' in pick) || !existing.has(pick.elementId))
+      if (existing.size + fresh.length > MAX_UNITS_PER_FRAME)
+        throw new Refusal(`a frame holds at most ${MAX_UNITS_PER_FRAME} translatable elements`)
+      const { ids, lost } = await idsOf(canvas.id, frame, fresh, by)
+      const skipped = lost.map((pick) => ({ pick, reason: 'the element is not in the frame’s saved HTML' }))
+      const html = doop.getFrame(frameId)?.html ?? ''
+      const sources = unitSources(html, ids)
+      const now = Date.now()
+      const rows = [...new Set(ids)].flatMap((elementId) => {
+        const source = sources.get(elementId)
+        if (source)
+          return [
+            {
+              canvasId: canvas.id,
+              frameId,
+              elementId,
+              sourceHtml: source.html,
+              sourceHash: source.hash,
+              missing: false,
+              createdBy: by,
+              createdAt: now,
+            },
+          ]
+        skipped.push({
+          pick: { elementId },
+          reason: 'the element cannot hold a translation (no content, or no end tag)',
+        })
+        return []
+      })
+      if (rows.length)
+        await doop.db
+          .insert(t.units)
+          .values(rows)
+          .onConflictDoUpdate({
+            target: [t.units.frameId, t.units.elementId],
+            set: {
+              sourceHtml: sql`excluded.source_html`,
+              sourceHash: sql`excluded.source_hash`,
+              missing: false,
+            },
+          })
+      const states = await publish(canvas.id, [frameId])
+      return { added: rows.map((row) => row.elementId), skipped, frame: states[frameId] ?? null }
+    },
+
+    /** Every text leaf of the frame that is not a unit yet, made one. */
+    async addTextUnits(canvas: Canvas, frameId: string, by: string) {
+      const frame = frameOn(canvas, frameId)
+      const existing = await unitsOf(frameId)
+      const leaves = textLeaves(frame.html, MAX_UNITS_PER_FRAME).filter(
+        (leaf) => !leaf.elementId || !existing.has(leaf.elementId),
+      )
+      const picks: UnitPick[] = leaves.map((leaf) =>
+        leaf.elementId ? { elementId: leaf.elementId } : { selector: leaf.selector! },
+      )
+      return this.addUnits(canvas, frameId, picks.slice(0, MAX_UNITS_PER_FRAME - existing.size), by)
+    },
+
+    async removeUnit(canvasId: string, frameId: string, elementId: string): Promise<FrameState | null> {
+      const where = (table: Tables['units'] | Tables['strings']) =>
+        and(eq(table.canvasId, canvasId), eq(table.frameId, frameId), eq(table.elementId, elementId))
+      const removed = await doop.db.delete(t.units).where(where(t.units)).returning({ elementId: t.units.elementId })
+      if (!removed.length) throw new Refusal('that element is not translatable', 404)
+      await doop.db.delete(t.strings).where(where(t.strings))
+      return (await publish(canvasId, [frameId]))[frameId] ?? null
+    },
+
+    /** Set translations; those that cannot be set are answered with why, the rest are written. Each frame is read
+     *  once, and its translations of one language checked in one composition. */
+    async setStrings(
+      canvas: Canvas,
+      inputs: readonly StringInput[],
+      by: string,
+    ): Promise<{ set: StringInput[]; refused: StringRefusal[]; frames: Record<string, FrameState | null> }> {
+      const languages = await languagesOf(canvas.id)
+      const refused: StringRefusal[] = []
+      const byFrame = new Map<string, StringInput[]>()
+      for (const input of inputs) {
+        const refuse = (reason: string) => refused.push({ ...input, reason })
+        if (!languages.targets.includes(input.language))
+          refuse(`${input.language} is not one of the canvas’s target languages (${languages.targets.join(', ')})`)
+        else if (input.html.length > MAX_STRING_CHARS) refuse(`a translation is at most ${MAX_STRING_CHARS} characters`)
+        else if (!canvas.frames.some((frame) => frame.id === input.frameId)) refuse('no such frame on this canvas')
+        else byFrame.set(input.frameId, [...(byFrame.get(input.frameId) ?? []), input])
+      }
+      const set: StringInput[] = []
+      const rows: Array<typeof t.strings.$inferInsert> = []
+      const now = Date.now()
+      for (const [frameId, frameInputs] of byFrame) {
+        const html = frameOn(canvas, frameId).html
+        const units = await unitsOf(frameId)
+        const sources = unitSources(html, units.keys())
+        const elements = new Map<string, Element>()
+        for (const element of walk(parseDocument(html))) {
+          const id = attr(element, ELEMENT_ID)
+          if (id !== undefined && !elements.has(id)) elements.set(id, element)
+        }
+        const candidates: Array<StringInput & { normalised: string; source: string }> = []
+        for (const input of frameInputs) {
+          const source = sources.get(input.elementId)
+          if (!units.has(input.elementId))
+            refused.push({ ...input, reason: 'that element is not translatable: make it translatable first' })
+          else if (!source) refused.push({ ...input, reason: 'the element is not in the frame any more' })
+          else
+            candidates.push({
+              ...input,
+              normalised: normaliseTranslation(input.html, elements.get(input.elementId)),
+              source: source.hash,
+            })
+        }
+        for (const language of new Set(candidates.map((candidate) => candidate.language))) {
+          const ofLanguage = candidates.filter((candidate) => candidate.language === language)
+          const fits = fittingTranslations(html, new Map(ofLanguage.map((c) => [c.elementId, c.normalised])))
+          for (const candidate of ofLanguage) {
+            const { normalised, source, ...input } = candidate
+            if (!fits.has(input.elementId)) {
+              refused.push({
+                ...input,
+                reason:
+                  'the translation’s markup does not fit inside the element (a block inside a paragraph, a tag left open)',
+              })
+              continue
+            }
+            set.push(input)
+            rows.push({
+              canvasId: canvas.id,
+              frameId,
+              elementId: input.elementId,
+              language,
+              html: normalised,
+              htmlHash: contentHash(normalised),
+              sourceHash: input.sourceHash ?? source,
+              updatedBy: by,
+              updatedAt: now,
+            })
+          }
+        }
+      }
+      if (rows.length)
+        await doop.db
+          .insert(t.strings)
+          .values(rows)
+          .onConflictDoUpdate({
+            target: [t.strings.frameId, t.strings.elementId, t.strings.language],
+            set: {
+              html: sql`excluded.html`,
+              htmlHash: sql`excluded.html_hash`,
+              sourceHash: sql`excluded.source_hash`,
+              updatedBy: sql`excluded.updated_by`,
+              updatedAt: sql`excluded.updated_at`,
+            },
+          })
+      const frames = rows.length
+        ? await publish(
+            canvas.id,
+            rows.map((row) => row.frameId),
+          )
+        : {}
+      return { set, refused, frames }
+    },
+
+    async removeString(canvasId: string, frameId: string, elementId: string, language: string) {
+      const removed = await doop.db
+        .delete(t.strings)
+        .where(
+          and(
+            eq(t.strings.canvasId, canvasId),
+            eq(t.strings.frameId, frameId),
+            eq(t.strings.elementId, elementId),
+            eq(t.strings.language, language),
+          ),
+        )
+        .returning({ frameId: t.strings.frameId })
+      if (!removed.length) throw new Refusal('no such translation', 404)
+      return (await publish(canvasId, [frameId]))[frameId] ?? null
+    },
+
+    /**
+     * Show a language on a page's frames, a frame or a layer; null shows the source. Flipping a page or a frame
+     * flips everything on it, so the layers flipped on their own there are flipped back first. A layer may be flipped
+     * to the source language, inside a frame showing another.
+     */
+    async flip(
+      canvas: Canvas,
+      target: FlipTarget,
+      language: string | null,
+    ): Promise<Record<string, FrameState | null>> {
+      const languages = await languagesOf(canvas.id)
+      if (language !== null && language !== languages.source && !languages.targets.includes(language))
+        throw new Refusal(`${language} is not one of the canvas’s languages`)
+      if ('pageId' in target || target.elementId === undefined) {
+        const frameIds = 'pageId' in target ? framesOfPage(canvas, target.pageId) : [frameOn(canvas, target.frameId).id]
+        if ('pageId' in target && !(canvas.pages ?? []).some((page) => page.id === target.pageId) && !frameIds.length)
+          throw new Refusal('no such page on this canvas', 404)
+        if (frameIds.length) {
+          await doop.db.delete(t.shown).where(and(eq(t.shown.canvasId, canvas.id), inArray(t.shown.frameId, frameIds)))
+          if (language !== null && language !== languages.source)
+            await doop.db
+              .insert(t.shown)
+              .values(frameIds.map((frameId) => ({ canvasId: canvas.id, frameId, elementId: '', language })))
+        }
+        return publish(canvas.id, frameIds)
+      }
+      const frame = frameOn(canvas, target.frameId)
+      const elementId = target.elementId
+      if (!hasElement(frame.html, elementId)) throw new Refusal('no element wears that id in the frame', 404)
+      const where = and(
+        eq(t.shown.canvasId, canvas.id),
+        eq(t.shown.frameId, frame.id),
+        eq(t.shown.elementId, elementId),
+      )
+      await doop.db.delete(t.shown).where(where)
+      if (language !== null)
+        await doop.db.insert(t.shown).values({ canvasId: canvas.id, frameId: frame.id, elementId, language })
+      return publish(canvas.id, [frame.id])
+    },
+
+    async exportFile(
+      canvas: Canvas,
+      format: ExchangeFormat,
+      options: { languages?: string[]; frameIds?: string[] },
+    ): Promise<string> {
+      const state = await data.canvasState(canvas.id)
+      if (!state.languages) throw new Refusal('set the canvas’s languages first', 409)
+      const names = Object.fromEntries(canvas.frames.map((frame) => [frame.id, frame.name]))
+      const order = canvas.frames.map((frame) => frame.id).filter((frameId) => state.frames[frameId])
+      if (format === 'xliff' && options.languages?.length === 0) throw new Refusal('name a language to export')
+      return exportedFile(
+        format,
+        exportedStrings(canvas.id, state, names, {
+          languages: options.languages,
+          frameIds: options.frameIds?.length ? options.frameIds : order,
+        }),
+      )
+    },
+
+    async importFile(canvas: Canvas, format: ExchangeFormat, content: string, by: string) {
+      return this.setStrings(canvas, importedStrings(format, content), by)
+    },
+
+    /** A frame was written: each unit's source as the frame now has it, and which ones it lost. */
+    async frameWritten(canvasId: string, frame: Frame): Promise<void> {
+      const cached = data.cached(frame.id)
+      const known = cached ? cached.state.units : Object.fromEntries(await unitsOf(frame.id))
+      const ids = Object.keys(known)
+      if (!ids.length) return
+      let html: string
+      try {
+        html = frame.html
+      } catch {
+        html = (await doop.loadFrame(frame.id))?.html ?? ''
+      }
+      const sources = unitSources(html, ids)
+      let changed = false
+      for (const elementId of ids) {
+        const source = sources.get(elementId)
+        const where = and(eq(t.units.frameId, frame.id), eq(t.units.elementId, elementId))
+        const updated = source
+          ? await doop.db
+              .update(t.units)
+              .set({ sourceHtml: source.html, sourceHash: source.hash, missing: false })
+              .where(
+                and(
+                  where,
+                  or(
+                    ne(t.units.sourceHtml, source.html),
+                    ne(t.units.sourceHash, source.hash),
+                    eq(t.units.missing, true),
+                  ),
+                ),
+              )
+              .returning({ elementId: t.units.elementId })
+          : await doop.db
+              .update(t.units)
+              .set({ missing: true })
+              .where(and(where, eq(t.units.missing, false)))
+              .returning({ elementId: t.units.elementId })
+        if (updated.length) changed = true
+      }
+      if (changed) await publish(canvasId, [frame.id])
+    },
+
+    /** A frame was deleted: its rows go. */
+    async frameDeleted(canvasId: string, frameId: string): Promise<void> {
+      const removed = await Promise.all(
+        [t.units, t.strings, t.shown].map((table) =>
+          doop.db.delete(table).where(eq(table.frameId, frameId)).returning({ frameId: table.frameId }),
+        ),
+      )
+      data.forget(frameId)
+      if (removed.some((rows) => rows.length)) say(canvasId, { type: 'frames', frames: { [frameId]: null } })
+    },
+
+    async canvasDeleted(canvasId: string): Promise<void> {
+      for (const table of [t.units, t.strings, t.shown, t.languages])
+        await doop.db.delete(table).where(eq(table.canvasId, canvasId))
+      data.forgetCanvas(canvasId)
+    },
+  }
+}
+
+function isEmpty(state: FrameState): boolean {
+  return (
+    state.shown === null &&
+    !Object.keys(state.layers).length &&
+    !Object.keys(state.units).length &&
+    !Object.keys(state.strings).length
+  )
+}
+
+function framesOfPage(canvas: Canvas, pageId: string): string[] {
+  const firstPage = canvas.pages?.[0]?.id ?? `${canvas.id}:page1`
+  return canvas.frames.filter((frame) => (frame.pageId ?? firstPage) === pageId).map((frame) => frame.id)
+}
+
+function hasElement(html: string, elementId: string): boolean {
+  for (const element of walk(parseDocument(html))) if (attr(element, ELEMENT_ID) === elementId) return true
+  return false
+}

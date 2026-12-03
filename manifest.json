@@ -1,0 +1,10 @@
+{
+  "$schema": "./node_modules/@doop-design/integration-api/manifest.schema.json",
+  "id": "l10n",
+  "name": "Localisation",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "server": "server.js",
+  "client": "client.js",
+  "migrations": "migrations"
+}

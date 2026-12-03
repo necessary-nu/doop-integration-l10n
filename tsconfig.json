@@ -15,6 +15,7 @@
     "erasableSyntaxOnly": true,
     "isolatedModules": true,
     "skipLibCheck": true,
+    "preserveSymlinks": true,
     "types": ["node"]
   },
   "include": ["src", "tests", "scripts", "drizzle.config.ts", "drizzle-schema.ts", "vitest.config.ts"]

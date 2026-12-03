@@ -232,3 +232,22 @@ export function fitsElement(html: string, elementId: string, translation: string
   }
   return apply(html, data).includes(` ${LANG}=`)
 }
+
+/** Which of these translations of one language can be shown in their elements in this source (`fitsElement` for
+ *  each): one composition of them all, and each left out of it (one inside another translated one, or one that does
+ *  not fit) checked on its own. */
+export function fittingTranslations(html: string, translations: ReadonlyMap<string, string>): Set<string> {
+  const strings: ComposeData['strings'] = {}
+  for (const [elementId, translation] of translations)
+    strings[elementId] = { target: { html: translation, hash: contentHash(translation) } }
+  const composed = apply(html, { source: 'source', frame: 'target', layers: {}, strings })
+  const fits = new Set<string>()
+  if (composed.includes(` ${LANG}=`))
+    for (const element of marked(parseDocument(composed))) {
+      const id = attr(element, ELEMENT_ID)
+      if (id !== undefined) fits.add(id)
+    }
+  for (const [elementId, translation] of translations)
+    if (!fits.has(elementId) && fitsElement(html, elementId, translation)) fits.add(elementId)
+  return fits
+}

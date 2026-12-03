@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { apply, editedUnits, fitsElement, strip, unitSources } from '../../src/shared/compose.ts'
+import { apply, editedUnits, fitsElement, fittingTranslations, strip, unitSources } from '../../src/shared/compose.ts'
 import { attr, contentHash, innerHtml, parseDocument, walk } from '../../src/shared/markup.ts'
 import type { ComposeData } from '../../src/shared/model.ts'
 
@@ -216,5 +216,24 @@ describe('unitSources', () => {
   it('reads the source of a composed document', () => {
     const composed = apply(HERO, data({ title0: { fr: 'Bonjour' } }))
     expect(unitSources(composed, ['title0']).get('title0')!.html).toBe('Hello <b>world</b>')
+  })
+})
+
+describe('fittingTranslations', () => {
+  it('answers which translations fit, nested ones and broken ones included', () => {
+    const html = page(
+      '<div data-doop-id="outer0"><p data-doop-id="inner0">In</p></div><p data-doop-id="para00">P</p><p data-doop-id="para01">Q</p>',
+    )
+    const fits = fittingTranslations(
+      html,
+      new Map([
+        ['outer0', '<p>Dedans</p>'],
+        ['inner0', 'Dedans'],
+        ['para00', '<p>block in a paragraph</p>'],
+        ['para01', 'Fine'],
+        ['absent', 'Nowhere'],
+      ]),
+    )
+    expect([...fits].sort()).toEqual(['inner0', 'outer0', 'para01'])
   })
 })
