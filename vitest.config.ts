@@ -1,9 +1,20 @@
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   test: {
     projects: [
-      { test: { name: 'unit', include: ['tests/unit/**/*.test.ts'] } },
+      {
+        resolve: {
+          alias: [
+            {
+              find: /^@doop-design\/integration-api$/,
+              replacement: fileURLToPath(new URL('./tests/unit/clientApi.stub.ts', import.meta.url)),
+            },
+          ],
+        },
+        test: { name: 'unit', include: ['tests/unit/**/*.test.ts'] },
+      },
       {
         test: {
           name: 'e2e',
