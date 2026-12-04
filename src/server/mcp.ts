@@ -1,4 +1,4 @@
-import type { IntegrationServerApi, McpToolHelpers, ServerExtension } from '@doop-design/integration-api/server'
+import type { IntegrationServerApi, IntegrationToolRegistry, McpToolHelpers } from '@doop-design/integration-api/server'
 import type { ExportedUnit } from '../shared/exchange.ts'
 import { exportedStrings } from '../shared/exchange.ts'
 import { LANGUAGE_TAG, MAX_STRING_CHARS } from '../shared/model.ts'
@@ -7,22 +7,21 @@ import { Refusal, type FlipTarget, type Service } from './service.ts'
 
 /**
  * The agents' side of localisation, on the same writes as the routes: read a canvas's translations, set its
- * languages, make text translatable, write translations and flip what a page, a frame or a layer shows.
+ * languages, make text translatable, write translations and flip what a page, a frame or a layer shows. Each tool's
+ * name starts with the package's id and an underscore, as Doop asks of a package's tools.
  */
-
-type McpServer = Parameters<NonNullable<ServerExtension['registerMcpTools']>>[0]
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
 
 export const MCP_GUIDE_LINES = [
-  '- Localisation (l10n): a canvas can be translated without copying frames. get_translations lists its languages and every translatable element (unit) with its source and translations, flagging missing and outdated ones; set_languages names the source and target languages; make_translatable makes a frame’s text (or elements by data-doop-id) translatable; set_translation writes translations (HTML, inline formatting kept) for one language; show_language flips a page, frame or layer to a language (null: back to the source). Flipping writes no frame and leaves sign-off alone; frames you read with get_frame are always the source.',
+  '- Localisation (l10n): a canvas can be translated without copying frames. l10n_get_translations lists its languages and every translatable element (unit) with its source and translations, flagging missing and outdated ones; l10n_set_languages names the source and target languages; l10n_make_translatable makes a frame’s text (or elements by data-doop-id) translatable; l10n_set_translation writes translations (HTML, inline formatting kept) for one language; l10n_show_language flips a page, frame or layer to a language (null: back to the source). Flipping writes no frame and leaves sign-off alone; frames you read with get_frame are always the source.',
 ]
 
 export function registerMcpTools(
   doop: IntegrationServerApi,
   data: Data,
   service: Service,
-  server: McpServer,
+  server: IntegrationToolRegistry,
   helpers: McpToolHelpers,
 ): void {
   const z = doop.zod
@@ -41,11 +40,11 @@ export function registerMcpTools(
   }
 
   server.registerTool(
-    'get_translations',
+    'l10n_get_translations',
     {
       title: 'Read a canvas’s translations',
       description:
-        'The canvas’s languages and, per frame, what it shows (`shown`, and layers flipped on their own) and its translatable elements (units): each with its data-doop-id, its source HTML, its translations by language (`outdated` when the source changed since), and `missing`, the target languages it has no translation in. Narrow with frame_id and language. Use it before set_translation.',
+        'The canvas’s languages and, per frame, what it shows (`shown`, and layers flipped on their own) and its translatable elements (units): each with its data-doop-id, its source HTML, its translations by language (`outdated` when the source changed since), and `missing`, the target languages it has no translation in. Narrow with frame_id and language. Use it before l10n_set_translation.',
       annotations: READ,
       inputSchema: {
         canvas_id: canvasId,
@@ -60,7 +59,10 @@ export function registerMcpTools(
         if (!canvas) throw new Refusal(`no canvas ${canvas_id} you can read`)
         const state = await data.canvasState(canvas.id)
         if (!state.languages)
-          return { languages: null, note: 'No languages yet: set them with set_languages, then make_translatable.' }
+          return {
+            languages: null,
+            note: 'No languages yet: set them with l10n_set_languages, then l10n_make_translatable.',
+          }
         const names = Object.fromEntries(canvas.frames.map((frame) => [frame.id, frame.name]))
         const frameIds = canvas.frames.map((frame) => frame.id).filter((id) => (frame_id ? id === frame_id : true))
         const exported = exportedStrings(canvas.id, state, names, {
@@ -91,7 +93,7 @@ export function registerMcpTools(
   )
 
   server.registerTool(
-    'set_languages',
+    'l10n_set_languages',
     {
       title: 'Set a canvas’s languages',
       description:
@@ -113,7 +115,7 @@ export function registerMcpTools(
   )
 
   server.registerTool(
-    'make_translatable',
+    'l10n_make_translatable',
     {
       title: 'Make text translatable',
       description:
@@ -152,11 +154,11 @@ export function registerMcpTools(
   )
 
   server.registerTool(
-    'set_translation',
+    'l10n_set_translation',
     {
       title: 'Write translations',
       description:
-        'Write translations into one target language, replacing any there. Each is the HTML that goes inside the element in place of its source: keep its inline formatting (<b>, <a href>, …) and write no element that cannot sit there (no <p> inside a paragraph). Answers what was written and what was refused, with why. The canvas does not change until a page, frame or layer shows the language (show_language).',
+        'Write translations into one target language, replacing any there. Each is the HTML that goes inside the element in place of its source: keep its inline formatting (<b>, <a href>, …) and write no element that cannot sit there (no <p> inside a paragraph). Answers what was written and what was refused, with why. The canvas does not change until a page, frame or layer shows the language (l10n_show_language).',
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
       inputSchema: {
         canvas_id: canvasId,
@@ -200,7 +202,7 @@ export function registerMcpTools(
   )
 
   server.registerTool(
-    'show_language',
+    'l10n_show_language',
     {
       title: 'Show a language',
       description:

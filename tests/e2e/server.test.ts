@@ -111,7 +111,13 @@ afterAll(async () => {
 describe('loading', () => {
   it('is listed as loaded, by its manifest', async () => {
     const { packages } = await owner.json<{ packages: Array<Record<string, unknown>> }>('GET', '/api/integrations')
-    expect(packages).toContainEqual({ id: 'l10n', name: 'Localisation', version: '0.1.0', loaded: true })
+    expect(packages).toContainEqual({
+      folder: 'l10n',
+      id: 'l10n',
+      name: 'Localisation',
+      version: '0.1.0',
+      loaded: true,
+    })
     expect(doop.log()).not.toContain('[integrations] l10n not loaded')
   })
 
@@ -372,9 +378,13 @@ describe('an agent over MCP', () => {
   it('lists the tools with their titles and annotations', async () => {
     const { tools } = await agent.listTools()
     const ours = tools.filter((tool) =>
-      ['get_translations', 'set_languages', 'make_translatable', 'set_translation', 'show_language'].includes(
-        tool.name,
-      ),
+      [
+        'l10n_get_translations',
+        'l10n_set_languages',
+        'l10n_make_translatable',
+        'l10n_set_translation',
+        'l10n_show_language',
+      ].includes(tool.name),
     )
     expect(ours).toHaveLength(5)
     for (const tool of ours) {
@@ -392,7 +402,7 @@ describe('an agent over MCP', () => {
       name: 'Pricing',
       html: PRICING,
     })
-    const made = await tool<{ added: string[]; units: Record<string, { source: string }> }>('make_translatable', {
+    const made = await tool<{ added: string[]; units: Record<string, { source: string }> }>('l10n_make_translatable', {
       canvas_id: canvasId,
       frame_id: pricing.id,
       all_text: true,
@@ -402,10 +412,10 @@ describe('an agent over MCP', () => {
     )
     const read = await tool<{
       frames: Array<{ frame_id: string; units: Array<{ element_id: string; source: string; missing: string[] }> }>
-    }>('get_translations', { canvas_id: canvasId, frame_id: pricing.id, language: 'de' })
+    }>('l10n_get_translations', { canvas_id: canvasId, frame_id: pricing.id, language: 'de' })
     const units = read.frames[0]!.units
     expect(units.every((unit) => unit.missing.includes('de'))).toBe(true)
-    const written = await tool<{ written: number; refused: unknown[] }>('set_translation', {
+    const written = await tool<{ written: number; refused: unknown[] }>('l10n_set_translation', {
       canvas_id: canvasId,
       language: 'de',
       translations: units.map((unit) => ({
@@ -419,7 +429,7 @@ describe('an agent over MCP', () => {
     })
     expect(written).toEqual({ written: units.length, refused: [] })
     await expect(
-      tool('set_translation', {
+      tool('l10n_set_translation', {
         canvas_id: canvasId,
         language: 'de',
         translations: [
@@ -434,7 +444,7 @@ describe('an agent over MCP', () => {
       written: 0,
       refused: [expect.objectContaining({ reason: expect.stringContaining('inline data') })],
     })
-    const shown = await tool<{ shown: Record<string, string | null> }>('show_language', {
+    const shown = await tool<{ shown: Record<string, string | null> }>('l10n_show_language', {
       canvas_id: canvasId,
       frame_id: pricing.id,
       language: 'de',
@@ -446,20 +456,20 @@ describe('an agent over MCP', () => {
     expect((await frameAs(pricing.id, true)).html).toBe(
       (await agentApi(`/frames/${pricing.id}/html`).then((res) => res.text())) || 'unreachable',
     )
-    const after = await tool<{ frames: Array<{ units: Array<{ missing: string[] }> }> }>('get_translations', {
+    const after = await tool<{ frames: Array<{ units: Array<{ missing: string[] }> }> }>('l10n_get_translations', {
       canvas_id: canvasId,
       frame_id: pricing.id,
     })
     expect(after.frames[0]!.units.every((unit) => !unit.missing.includes('de'))).toBe(true)
     /* a reader’s refusal comes back as the tool’s error */
-    await expect(tool('show_language', { canvas_id: 'nope', frame_id: pricing.id, language: 'de' })).rejects.toThrow(
-      /no canvas nope/,
-    )
+    await expect(
+      tool('l10n_show_language', { canvas_id: 'nope', frame_id: pricing.id, language: 'de' }),
+    ).rejects.toThrow(/no canvas nope/)
   })
 
   it('flips a whole page back to the source', async () => {
     const pageId = (await frameAs(home.id, true)).pageId ?? `${canvasId}:page1`
-    await tool('show_language', { canvas_id: canvasId, page_id: pageId, language: null })
+    await tool('l10n_show_language', { canvas_id: canvasId, page_id: pageId, language: null })
     const frames = (await state()).frames
     expect(Object.values(frames).every((frame) => frame.shown === null)).toBe(true)
     expect((await frameAs(home.id, false)).html).not.toContain('data-l10n-lang')
@@ -682,8 +692,8 @@ describe('deleting', () => {
     const db = new PGlite(path.join(doop.dir, 'data', 'pg'))
     try {
       const migrations = await db.query<{ hash: string }>('select hash from drizzle.__integration_l10n')
-      expect(migrations.rows).toHaveLength(2)
-      for (const table of ['l10n_languages', 'l10n_units', 'l10n_strings', 'l10n_shown', 'l10n_deleted']) {
+      expect(migrations.rows).toHaveLength(1)
+      for (const table of ['l10n__languages', 'l10n__units', 'l10n__strings', 'l10n__shown', 'l10n__deleted']) {
         const gone = await db.query<{ n: number }>(`select count(*)::int as n from ${table} where canvas_id = $1`, [
           doomed,
         ])
@@ -691,7 +701,7 @@ describe('deleting', () => {
         const kept = await db.query<{ n: number }>(`select count(*)::int as n from ${table} where canvas_id = $1`, [
           canvasId,
         ])
-        if (table !== 'l10n_shown') expect(kept.rows[0]!.n, table).toBeGreaterThan(0)
+        if (table !== 'l10n__shown') expect(kept.rows[0]!.n, table).toBeGreaterThan(0)
       }
     } finally {
       await db.close()

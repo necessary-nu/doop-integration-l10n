@@ -22,8 +22,8 @@ const api = vi.hoisted(() => {
     steps: [] as Array<{
       label?: string
       coalesce?: { integration: string; key: string }
-      undo(): Promise<unknown>
-      redo(): Promise<unknown>
+      undo(current: (frameId: string) => string): Promise<unknown>
+      redo(current: (frameId: string) => string): Promise<unknown>
     }>,
     toasts: [] as string[],
     requests: [] as Array<{ method: string; path: string; body?: Record<string, string> }>,
@@ -34,14 +34,14 @@ const api = vi.hoisted(() => {
 
 vi.mock('@doop-design/integration-api', () => ({
   ApiError: api.ApiError,
-  useStore: { getState: () => ({ canvas: { id: 'canvas' } }) },
-  canEditOpenCanvas: () => api.canEdit,
-  recordIntegration: (step: (typeof api.steps)[number]) => api.steps.push(step),
+  getOpenCanvas: () => ({ id: 'canvas', name: 'Canvas' }),
+  canEdit: () => api.canEdit,
+  beginIntegrationEdit: () => (step: (typeof api.steps)[number]) => api.steps.push(step),
   showToast: (text: string) => api.toasts.push(text),
   getLanguage: () => 'en',
   useLanguage: () => 'en',
-  canvasPages: () => [],
-  pageFrames: () => [],
+  getCurrentPageId: () => null,
+  getFrames: () => [],
   canvasIntegrationFetch: async (_canvasId: string, _id: string, path: string, init: RequestInit) => {
     const body = init.body ? (JSON.parse(String(init.body)) as Record<string, string>) : undefined
     api.requests.push({ method: init.method ?? 'GET', path, body })
@@ -91,6 +91,9 @@ function serve() {
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 20))
 
+/** Every frame under the id it had: what Doop hands a step's undo and redo while no frame came back under another. */
+const same = (frameId: string) => frameId
+
 beforeEach(() => {
   api.canEdit = true
   api.steps.length = 0
@@ -119,9 +122,9 @@ describe('captureEdits', () => {
     expect(roomStore.getState()!.frames.home!.strings.title0!.de!.html).toBe('Hallo du')
     expect(api.steps).toHaveLength(1)
 
-    await api.steps[0]!.undo()
+    await api.steps[0]!.undo(same)
     expect(api.requests.at(-1)!.body!.html).toBe('Hallo')
-    await api.steps[0]!.redo()
+    await api.steps[0]!.redo(same)
     expect(api.requests.at(-1)!.body!.html).toBe('Hallo du')
   })
 
@@ -136,10 +139,25 @@ describe('captureEdits', () => {
       { integration: 'l10n', key: 'home/title0/de' },
     ])
     /* Doop keeps the first change's undo, back to before the run, and the last one's redo */
-    await api.steps[0]!.undo()
+    await api.steps[0]!.undo(same)
     expect(api.requests.at(-1)!.body!.html).toBe('Hallo')
-    await api.steps[1]!.redo()
+    await api.steps[1]!.redo(same)
     expect(api.requests.at(-1)!.body!.html).toBe('Hallo du da')
+  })
+
+  it('undoes and redoes on the frame as it is now, when undo brought it back under another id', async () => {
+    captureEdits('home', edited('Hallo du'))
+    await settled()
+    const restored = (frameId: string) => (frameId === 'home' ? 'home-again' : frameId)
+    await api.steps[0]!.undo(restored)
+    expect(api.requests.at(-1)!.body).toEqual({
+      frameId: 'home-again',
+      elementId: 'title0',
+      language: 'de',
+      html: 'Hallo',
+    })
+    await api.steps[0]!.redo(restored)
+    expect(api.requests.at(-1)!.body).toMatchObject({ frameId: 'home-again', html: 'Hallo du' })
   })
 
   it('sends nothing for a document whose translations are as stored, or for someone who may not edit', async () => {
@@ -151,14 +169,48 @@ describe('captureEdits', () => {
     expect(api.requests).toEqual([])
   })
 
-  it('says why an edit was refused and shows the stored translation again', async () => {
+  it('composes the frame with the edit before the document’s strip returns, and after its save', async () => {
+    const before = roomStore.frameData('home')
+    captureEdits('home', edited('Hallo du'))
+    /* Doop compares the document with the stored one composed as soon as strip returns */
+    expect(roomStore.frameData('home')!.strings.title0!.de).toEqual({ html: 'Hallo du', hash: contentHash('Hallo du') })
+    expect(roomStore.frameData('home')).not.toEqual(before)
+    await settled()
+    expect(roomStore.frameData('home')!.strings.title0!.de!.html).toBe('Hallo du')
+    expect(roomStore.getState()!.frames.home!.strings.title0!.de!.html).toBe('Hallo du')
+  })
+
+  it('says why an edit was refused and composes the frame with the stored translation again', async () => {
     api.refuse = 'a translation may not carry inline data (image/png)'
     const before = roomStore.frameData('home')
+    let heard = 0
+    const stop = roomStore.subscribe(() => heard++)
     captureEdits('home', edited('Hallo <img src="data:image/png;base64,AAAA">'))
+    expect(roomStore.frameData('home')!.strings.title0!.de!.html).toBe('Hallo <img src="data:image/png;base64,AAAA">')
     await settled()
+    stop()
     expect(api.toasts).toEqual(['The German text was not saved: a translation may not carry inline data (image/png)'])
     expect(api.steps).toEqual([])
-    expect(roomStore.frameData('home')).not.toBe(before)
+    /* kept, then let go: the frame was composed with the edit, then with what is stored */
+    expect(heard).toBe(2)
     expect(roomStore.frameData('home')).toEqual(before)
+  })
+
+  it('goes on showing a later edit of the translation when an earlier one is refused', async () => {
+    let refuseFirst = true
+    api.respond = (method, _path, body) => {
+      if (method !== 'PUT') return undefined
+      if (refuseFirst) {
+        refuseFirst = false
+        throw new api.ApiError(422, JSON.stringify({ error: 'no' }))
+      }
+      return { frame: frameWith(body!.html!) }
+    }
+    captureEdits('home', edited('Hallo d'))
+    captureEdits('home', edited('Hallo du'))
+    await settled()
+    expect(api.toasts).toHaveLength(1)
+    expect(roomStore.frameData('home')!.strings.title0!.de!.html).toBe('Hallo du')
+    expect(roomStore.getState()!.frames.home!.strings.title0!.de!.html).toBe('Hallo du')
   })
 })

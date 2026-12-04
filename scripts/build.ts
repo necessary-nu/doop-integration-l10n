@@ -1,11 +1,15 @@
 import { build } from 'esbuild'
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /**
  * The package folder Doop mounts, `dist/l10n/`: manifest.json (without `$schema`, which points into this repo's
  * node_modules), server.js with every dependency bundled (Doop's libraries come through `doop`), client.js with the
  * four imports the editor page's import map resolves left out, client.css, and the drizzle-kit migrations.
+ *
+ * The manifest's `apiVersion` is the Doop the package was built for: the version of the `@doop-design/integration-api`
+ * types installed, which the build reads, so the two never differ.
  */
 
 const root = path.join(import.meta.dirname, '..')
@@ -20,6 +24,10 @@ const { $schema: _schema, ...manifest } = JSON.parse(readFileSync(path.join(root
 >
 const { version } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as { version: string }
 if (manifest.version !== version) throw new Error(`manifest.json is ${manifest.version}, package.json ${version}`)
+const types = fileURLToPath(import.meta.resolve('@doop-design/integration-api/package.json'))
+const { version: apiVersion } = JSON.parse(readFileSync(types, 'utf8')) as { version: string }
+if (manifest.apiVersion !== apiVersion)
+  throw new Error(`manifest.json's apiVersion is ${manifest.apiVersion}, the types installed are Doop ${apiVersion}'s`)
 writeFileSync(path.join(out, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
 
 await Promise.all([

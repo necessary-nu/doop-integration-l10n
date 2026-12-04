@@ -8,9 +8,10 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-  pageFrames,
   showToast,
-  useStore,
+  useCanEdit,
+  useCurrentPageId,
+  useFrames,
   type IntegrationLayersTab,
 } from '@doop-design/integration-api'
 import { useRef, useState, type FormEvent } from 'react'
@@ -18,7 +19,7 @@ import type { ExchangeFormat } from '../../shared/exchange.ts'
 import { LANGUAGE_TAG, type FrameState, type Languages } from '../../shared/model.ts'
 import { downloadStrings, importStrings, reasonOf } from '../api.ts'
 import { changeLanguages } from '../edits.ts'
-import { useCanEdit, useCanvasState, usePageId } from '../hooks.ts'
+import { useCanvasState } from '../hooks.ts'
 import { tr, useLanguageName, useT } from '../i18n.ts'
 import { plainText, statusOf } from '../status.ts'
 import { TranslationField } from './fields.tsx'
@@ -161,9 +162,10 @@ function Units({
 }) {
   const t = useT()
   const name = useLanguageName()
-  const canvas = useStore((s) => s.canvas)
-  const pageId = usePageId()
-  const onPage = canvas && pageId ? pageFrames(canvas, pageId) : []
+  const pageId = useCurrentPageId()
+  /* with no page, every frame of the canvas, which the list leaves out */
+  const listed = useFrames(pageId ?? undefined)
+  const onPage = pageId ? listed : []
   const groups = onPage.flatMap((frame) => {
     const state = frames[frame.id]
     const units = state ? Object.entries(state.units).filter(([, unit]) => !unit.missing) : []

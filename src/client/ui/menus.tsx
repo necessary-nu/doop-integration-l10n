@@ -3,6 +3,7 @@ import {
   ContextMenuSub,
   ContextMenuSubContent,
   ContextMenuSubTrigger,
+  useCanEdit,
   type ElementMenuProps,
   type FrameMenuProps,
   type PageMenuProps,
@@ -10,7 +11,7 @@ import {
 import type { ReactNode } from 'react'
 import type { Languages } from '../../shared/model.ts'
 import { flip, makeAllTranslatable, makeTranslatable, stopTranslating } from '../edits.ts'
-import { useCanEdit, useCanvasState, usePageLanguage } from '../hooks.ts'
+import { useCanvasState, usePageLanguage } from '../hooks.ts'
 import { useLanguageName, useT } from '../i18n.ts'
 import { CheckGlyph } from './glyphs.tsx'
 

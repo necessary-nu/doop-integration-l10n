@@ -1,7 +1,15 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import type { Browser, BrowserContext, ElementHandle, KeyInput, Frame as PageFrame, Page } from 'puppeteer-core'
+import type {
+  Browser,
+  BrowserContext,
+  ElementHandle,
+  HTTPRequest,
+  KeyInput,
+  Frame as PageFrame,
+  Page,
+} from 'puppeteer-core'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import type { CanvasState } from '../../src/shared/model.ts'
 import { Person, eventually, startDoop, type Doop } from '../e2e/doop.ts'
@@ -334,6 +342,79 @@ describe.skipIf(!findBrowserPath())('the localisation package in the editor', ()
     await frameShows(alice, 'h1', 'Hallo Welt')
     await frameShows(bob, 'h1', 'Hallo Welt')
     expect((await stored()).html).not.toContain('schöne')
+  })
+
+  /* Doop compares the runtime's document with the frame composed from the package's data as soon as `strip` returns,
+     and posts the stored document back in where they differ: the package keeps the edit in its data before then. */
+  it('keeps showing an edit of the German text while its save is on its way', async () => {
+    /* recorded inside the frame, so a document shown for a moment, between two of the test's reads, is caught */
+    const doc = await frameDocument(alice)
+    await doc.evaluate(() => {
+      const seen: string[] = [document.querySelector('h1')?.textContent ?? '']
+      new MutationObserver(() => {
+        const text = document.querySelector('h1')?.textContent ?? ''
+        if (seen.at(-1) !== text) seen.push(text)
+      }).observe(document, { subtree: true, childList: true, characterData: true })
+      ;(window as unknown as { l10nSeen: string[] }).l10nSeen = seen
+    })
+    const seen = () => doc.evaluate(() => (window as unknown as { l10nSeen: string[] }).l10nSeen)
+    /* the translation's save is held until the frame has had time to show what it will */
+    const held: HTTPRequest[] = []
+    const hold = (request: HTTPRequest) => {
+      if (request.method() === 'PUT' && new URL(request.url()).pathname === l10n('/strings')) held.push(request)
+      else void request.continue()
+    }
+    await alice.setRequestInterception(true)
+    alice.on('request', hold)
+    try {
+      await retype(alice, 'h1', 'Hallo neue Welt')
+      await eventually(async () => expect(held.length).toBeGreaterThan(0))
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      await snap(alice, 'edit-while-saving')
+      const whileSaving = await seen()
+      for (const request of held.splice(0)) await request.continue()
+      await eventually(async () => expect(await germanOf('Hello world')).toBe('Hallo neue Welt'), 15_000)
+      await frameShows(alice, 'h1', 'Hallo neue Welt')
+      /* once the text typed shows, nothing else does: not the translation it replaced */
+      expect(whileSaving.slice(whileSaving.indexOf('Hallo neue Welt'))).toEqual(['Hallo neue Welt'])
+    } finally {
+      alice.off('request', hold)
+      for (const request of held.splice(0)) await request.continue()
+      await alice.setRequestInterception(false)
+      const [elementId] = Object.entries((await state()).frames[frameId]!.units).find(
+        ([, unit]) => unit.sourceHtml === 'Hello world',
+      )!
+      await owner.json('PUT', l10n('/strings'), { frameId, elementId, language: 'de', html: 'Hallo Welt' })
+      await frameShows(alice, 'h1', 'Hallo Welt')
+      await focusCanvas(alice)
+    }
+  })
+
+  it('shows the stored German text again, and says why, when an edit of it is refused', async () => {
+    const refuse = (request: HTTPRequest) => {
+      if (request.method() === 'PUT' && new URL(request.url()).pathname === l10n('/strings'))
+        void request.respond({
+          status: 422,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'refused for the test' }),
+        })
+      else void request.continue()
+    }
+    await alice.setRequestInterception(true)
+    alice.on('request', refuse)
+    try {
+      await retype(alice, 'h1', 'Hallo verweigerte Welt')
+      await alice.waitForFunction(() => document.body.textContent?.includes('refused for the test'), {
+        timeout: 15_000,
+      })
+      await frameShows(alice, 'h1', 'Hallo Welt')
+      await snap(alice, 'edit-refused')
+      expect(await germanOf('Hello world')).toBe('Hallo Welt')
+    } finally {
+      alice.off('request', refuse)
+      await alice.setRequestInterception(false)
+      await focusCanvas(alice)
+    }
   })
 
   it('saves an edit of text the frame shows untranslated, as an edit of its design', async () => {

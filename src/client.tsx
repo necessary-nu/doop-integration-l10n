@@ -20,7 +20,7 @@ export { roomStore }
 
 const integration: ClientIntegration = {
   id: 'l10n',
-  name: 'Localisation',
+  name: () => tr('name'),
   onRoomData: roomStore.onRoomData,
   onRoomMessage: roomStore.onRoomMessage,
   compose: {

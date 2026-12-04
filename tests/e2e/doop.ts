@@ -131,8 +131,12 @@ export class Person {
        no origin */
     const headers = new Headers({ 'Content-Type': 'application/json', Cookie: this.cookie(), Origin: this.doop.base })
     new Headers(init.headers).forEach((value, name) => headers.set(name, value))
-    /* the header by which the editor says it composes frames itself (Doop's COMPOSES_HEADER) */
-    if (init.composes) headers.set('x-doop-composes-frames', '1')
+    /* the headers by which the editor says it composes frames itself (Doop's COMPOSES_HEADER), this package's part
+       included (COMPOSES_INTEGRATIONS_HEADER): a browser names each package whose client composes in it */
+    if (init.composes) {
+      headers.set('x-doop-composes-frames', '1')
+      headers.set('x-doop-composes-integrations', 'l10n')
+    }
     const res = await fetch(this.doop.base + pathname, { ...init, headers, redirect: 'manual' })
     for (const set of res.headers.getSetCookie()) {
       const [pair = ''] = set.split(';')
@@ -179,8 +183,8 @@ export class Room {
     ws.on('error', () => {})
   }
 
-  /** Join as `person`. `composes`: the editor's join, which composes frames itself (sent sources); without it, a
-   *  client that does not (a native app), sent frames composed. */
+  /** Join as `person`. `composes`: the editor's join, which composes frames itself, this package's part included
+   *  (sent sources); without it, a client that does not (a native app), sent frames composed. */
   static async join(person: Person, canvasId: string, composes: boolean): Promise<Room> {
     const ws = new WebSocket(`ws://localhost:${person.doop.port}/ws`, { headers: { Cookie: person.cookie() } })
     const room = new Room(ws)
@@ -192,7 +196,7 @@ export class Room {
           clientId: `l10n-${Math.random()}`,
           name: 'tester',
           kind: 'user',
-          ...(composes ? { pagesOnDemand: true, composesFrames: true } : {}),
+          ...(composes ? { pagesOnDemand: true, composesFrames: true, composesIntegrations: ['l10n'] } : {}),
         }),
       ),
     )

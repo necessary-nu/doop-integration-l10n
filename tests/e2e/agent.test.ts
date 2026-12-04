@@ -43,7 +43,13 @@ const GERMAN: Record<string, string> = {
   'Design once, ship everywhere.': 'Einmal entwerfen, überall ausliefern.',
 }
 
-const L10N_TOOLS = ['get_translations', 'set_languages', 'make_translatable', 'set_translation', 'show_language']
+const L10N_TOOLS = [
+  'l10n_get_translations',
+  'l10n_set_languages',
+  'l10n_make_translatable',
+  'l10n_set_translation',
+  'l10n_show_language',
+]
 
 /**
  * The Anthropic Messages API as the Doop Agent's run reads it, streamed (the SDK's `messages.stream`). A request that
@@ -71,7 +77,7 @@ class FakeModel {
 
   /** The run's requests: those offering the l10n tools. */
   runs(): ModelRequest[] {
-    return this.requests.filter((request) => request.tools?.some((tool) => tool.name === 'get_translations'))
+    return this.requests.filter((request) => request.tools?.some((tool) => tool.name === 'l10n_get_translations'))
   }
 
   private async answer(req: IncomingMessage, res: ServerResponse) {
@@ -83,7 +89,7 @@ class FakeModel {
     }
     const request = JSON.parse(body) as ModelRequest
     this.requests.push(request)
-    const isRun = request.tools?.some((tool) => tool.name === 'get_translations')
+    const isRun = request.tools?.some((tool) => tool.name === 'l10n_get_translations')
     const content = isRun ? this.nextStep(request.messages) : [{ type: 'text', text: 'Noted.' }]
     const stop = content.some((block) => block.type === 'tool_use') ? 'tool_use' : 'end_turn'
     if (request.stream) {
@@ -110,13 +116,14 @@ class FakeModel {
       { type: 'text', text: `Calling ${name}.` },
       { type: 'tool_use', id: `toolu_${++this.ids}`, name, input },
     ]
-    if (!answered.has('get_translations')) return call('get_translations', { frame_id: this.frameId, language: 'de' })
-    if (!answered.has('set_translation')) {
-      const read = JSON.parse(answered.get('get_translations')!) as {
+    if (!answered.has('l10n_get_translations'))
+      return call('l10n_get_translations', { frame_id: this.frameId, language: 'de' })
+    if (!answered.has('l10n_set_translation')) {
+      const read = JSON.parse(answered.get('l10n_get_translations')!) as {
         frames: Array<{ frame_id: string; units: Array<{ element_id: string; source: string }> }>
       }
       const units = read.frames.find((frame) => frame.frame_id === this.frameId)?.units ?? []
-      return call('set_translation', {
+      return call('l10n_set_translation', {
         language: 'de',
         translations: units.map((unit) => ({
           frame_id: this.frameId,
@@ -125,7 +132,8 @@ class FakeModel {
         })),
       })
     }
-    if (!answered.has('show_language')) return call('show_language', { frame_id: this.frameId, language: 'de' })
+    if (!answered.has('l10n_show_language'))
+      return call('l10n_show_language', { frame_id: this.frameId, language: 'de' })
     return [{ type: 'text', text: 'The Home frame is translated into German and shows German now.' }]
   }
 
@@ -279,11 +287,11 @@ describe('the Doop Agent with the localisation tools', () => {
       expect(Object.keys(tool!.input_schema.properties ?? {})).not.toContain('agent_name')
       expect(tool!.input_schema.required ?? []).not.toContain('canvas_id')
     }
-    const setTranslation = offered.get('set_translation')!
+    const setTranslation = offered.get('l10n_set_translation')!
     expect(setTranslation.description).toContain('Write translations into one target language')
     expect(setTranslation.input_schema.required).toEqual(expect.arrayContaining(['language', 'translations']))
     expect(setTranslation.input_schema.properties!.translations!.type).toBe('array')
-    expect(offered.get('show_language')!.input_schema.required ?? []).toEqual(['language'])
+    expect(offered.get('l10n_show_language')!.input_schema.required ?? []).toEqual(['language'])
 
     /* and told of them in its system prompt, with the package's guide lines */
     const system = (Array.isArray(first!.system) ? first!.system.map((block) => block.text) : [first!.system]).join(

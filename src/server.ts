@@ -4,33 +4,21 @@ import type { ComposeData } from './shared/model.ts'
 import { createData } from './server/data.ts'
 import { MCP_GUIDE_LINES, registerMcpTools } from './server/mcp.ts'
 import { HTML_FREE_ROUTES, canvasRoutes } from './server/routes.ts'
-import { createService, frameKey } from './server/service.ts'
+import { createService } from './server/service.ts'
 import { tables } from './tables.ts'
 
 /**
  * The localisation integration's server side (server.js). Translations live in the package's tables; a frame shows
  * one through `compose`, so flipping a page, a frame or a layer writes no frame. See DESIGN.md.
+ *
+ * A frame's render reads its translations and flips alone, so `compose` names no `renderKeys`: Doop keys each render
+ * by its frame's id, which the service bumps. The notices come one at a time, in commit order, once what they tell
+ * of is stored, so a copy's rows are in place before Doop tells of the copy written.
  */
 const l10n: IntegrationFactory = (doop) => {
   const t = tables(doop.drizzle.pgCore)
   const data = createData(doop, t)
   const service = createService(doop, t, data)
-
-  /* frame writes, one frame at a time in the order Doop tells of them. A copy waits for what its sources have
-     queued (a deletion an undo brings back keeps its rows first) and is queued under each frame it makes, so the
-     `onFrameWritten` Doop tells of a new frame next runs once its rows are there */
-  const queues = new Map<string, Promise<void>>()
-  function inOrder(frameIds: readonly string[], work: () => Promise<void>, after: readonly string[] = []) {
-    const before = [...frameIds, ...after].flatMap((frameId) => queues.get(frameId) ?? [])
-    const next = Promise.allSettled(before).then(work)
-    for (const frameId of frameIds) queues.set(frameId, next)
-    void next
-      .catch(() => undefined)
-      .finally(() => {
-        for (const frameId of frameIds) if (queues.get(frameId) === next) queues.delete(frameId)
-      })
-    return next
-  }
 
   return {
     id: 'l10n',
@@ -45,18 +33,12 @@ const l10n: IntegrationFactory = (doop) => {
       frameData: (canvasId, frameId) => data.frameData(canvasId, frameId),
       apply: (html, composeData) => apply(html, composeData as ComposeData),
       strip,
-      renderKeys: (frame) => [frameKey(frame.id)],
     },
     onFrameWritten: (change) =>
       'deleted' in change
-        ? inOrder([change.frameId], () => service.frameDeleted(change.canvasId, change.frameId))
-        : inOrder([change.frame.id], () => service.frameWritten(change.canvasId, change.frame)),
-    onFramesCopied: (copied) =>
-      inOrder(
-        copied.frames.map(({ to }) => to.frameId),
-        () => service.framesCopied(copied),
-        copied.frames.map(({ from }) => from.frameId),
-      ),
+        ? service.frameDeleted(change.canvasId, change.frameId)
+        : service.frameWritten(change.canvasId, change.frame),
+    onFramesCopied: (copied) => service.framesCopied(copied),
     onCanvasDeleted: (canvasId) => service.canvasDeleted(canvasId),
   }
 }

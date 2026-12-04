@@ -1,4 +1,4 @@
-import { onFrameShown, useStore, type ElementMarker } from '@doop-design/integration-api'
+import { onFrameShown, useFrame, type ElementMarker } from '@doop-design/integration-api'
 import { useEffect, useMemo } from 'react'
 import { useCanvasState } from '../hooks.ts'
 import { useLanguageName, useT } from '../i18n.ts'
@@ -15,10 +15,8 @@ export function useMarkers(frameId: string): readonly ElementMarker[] {
   const state = useCanvasState()
   const frameState = state?.frames[frameId]
   const languages = state?.languages ?? null
-  const size = useStore((s) => {
-    const frame = s.canvas?.frames.find((candidate) => candidate.id === frameId)
-    return frame ? `${frame.width}x${frame.height}` : ''
-  })
+  const frame = useFrame(frameId)
+  const size = frame ? `${frame.width}x${frame.height}` : ''
   const shown = useMemo(() => (frameState && languages ? showing(frameState, languages) : []), [frameState, languages])
   const translated = shown
     .filter((unit) => unit.status !== 'missing')
@@ -44,7 +42,8 @@ export function useMarkers(frameId: string): readonly ElementMarker[] {
         markers.push({
           elementId,
           key: kind,
-          title,
+          /* worded in the language this render reads; the hook renders again when it changes */
+          title: () => title,
           content: (
             <span className={`l10n-marker l10n-marker--${kind}`} data-l10n-marker={kind}>
               {tag} · {label}

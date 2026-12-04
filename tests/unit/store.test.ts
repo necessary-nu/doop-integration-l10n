@@ -68,20 +68,69 @@ describe('the room store', () => {
   })
 })
 
-describe('recompose', () => {
-  it('hands a frame a new data object with the same content, and leaves the others', () => {
+describe('keep', () => {
+  const french = (store: ReturnType<typeof createRoomStore>, frameId = 'one') =>
+    store.frameData(frameId)?.strings.aaaaaa?.fr
+
+  it('lays an edit over the frame’s data at once, the same object while nothing changes, until let go', () => {
     const store = createRoomStore()
     store.onRoomData('canvas', init)
     const one = store.frameData('one')
-    const two = store.frameData('two')
     let heard = 0
     store.subscribe(() => heard++)
-    store.recompose('one')
+    const release = store.keep('one', 'aaaaaa', 'fr', 'Salut', contentHash('Salut'))
     expect(heard).toBe(1)
-    expect(store.frameData('one')).not.toBe(one)
+    expect(french(store)).toEqual({ html: 'Salut', hash: contentHash('Salut') })
+    expect(store.frameData('one')).toBe(store.frameData('one'))
+    /* what the room's state says is what is stored */
+    expect(store.getState()!.frames.one!.strings.aaaaaa!.fr!.html).toBe('Bonjour')
+    release()
+    expect(heard).toBe(2)
     expect(store.frameData('one')).toEqual(one)
+    release()
+    expect(heard).toBe(2)
+  })
+
+  it('keeps the edit over a room message about the frame that lands before its save', () => {
+    const store = createRoomStore()
+    store.onRoomData('canvas', init)
+    const release = store.keep('one', 'aaaaaa', 'fr', 'Salut', contentHash('Salut'))
+    store.onRoomMessage('canvas', { type: 'frames', frames: { one: { ...frame('fr'), layers: { x: 'fr' } } } })
+    expect(french(store)?.html).toBe('Salut')
+    /* the save landed: the stored translation is the edit, and letting it go changes nothing shown */
+    store.onRoomMessage('canvas', { type: 'frames', frames: { one: frame('fr', 'Salut') } })
+    release()
+    expect(french(store)).toEqual({ html: 'Salut', hash: contentHash('Salut') })
+  })
+
+  it('lets a later edit of the same translation stand when an earlier one is let go', () => {
+    const store = createRoomStore()
+    store.onRoomData('canvas', init)
+    const first = store.keep('one', 'aaaaaa', 'fr', 'Sal', contentHash('Sal'))
+    const second = store.keep('one', 'aaaaaa', 'fr', 'Salut', contentHash('Salut'))
+    first()
+    expect(french(store)?.html).toBe('Salut')
+    second()
+    expect(french(store)?.html).toBe('Bonjour')
+  })
+
+  it('keeps a translation the frame has none of yet, and leaves the other frames', () => {
+    const store = createRoomStore()
+    store.onRoomData('canvas', {
+      languages: { source: 'en', targets: ['fr'] },
+      frames: { one: { ...frame('fr'), strings: {} }, two: frame(null) },
+    })
+    const two = store.frameData('two')
+    store.keep('one', 'aaaaaa', 'fr', 'Salut', contentHash('Salut'))
+    expect(french(store)?.html).toBe('Salut')
     expect(store.frameData('two')).toBe(two)
-    store.recompose('nothing')
-    expect(heard).toBe(1)
+  })
+
+  it('forgets what it kept when another canvas opens', () => {
+    const store = createRoomStore()
+    store.onRoomData('canvas', init)
+    store.keep('one', 'aaaaaa', 'fr', 'Salut', contentHash('Salut'))
+    store.onRoomData('canvas', init)
+    expect(french(store)?.html).toBe('Bonjour')
   })
 })

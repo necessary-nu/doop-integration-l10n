@@ -244,6 +244,22 @@ describe('strip', () => {
     expect(strip(strip(composed))).toBe(strip(composed))
   })
 
+  it('takes a stream apart as Doop strips it, each chunk joined to what was stored before it, wherever it is cut', () => {
+    const composed = apply(HERO, data({ title0: { fr: 'Bonjour <b>le monde</b>' }, note00: { fr: 'Note calme' } }))
+    for (let cut = 1; cut < composed.length; cut++) {
+      const stored = strip(composed.slice(0, cut))
+      expect(strip(stored + composed.slice(cut)), `cut at ${cut}`).toBe(HERO)
+    }
+  })
+
+  it('leaves a translated element its stream has not finished as it is, and strips the ones before it', () => {
+    const composed = apply(HERO, data({ title0: { fr: 'Bonjour <b>le monde</b>' }, note00: { fr: 'Note calme' } }))
+    const cut = composed.slice(0, composed.indexOf('Note calme') + 4)
+    const stripped = strip(cut)
+    expect(stripped.startsWith(HERO.slice(0, HERO.indexOf('<p')))).toBe(true)
+    expect(stripped.endsWith(cut.slice(cut.indexOf('<p')))).toBe(true)
+  })
+
   it('restores the source from a document the browser serialized again, keeping other attribute edits', () => {
     const html = page('<p data-doop-id="aaaaaa" lang="en-GB" class="a">Colour</p>')
     const composed = apply(html, data({ aaaaaa: { fr: 'Couleur' } }))

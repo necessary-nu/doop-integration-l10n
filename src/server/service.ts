@@ -1,4 +1,4 @@
-import type { Canvas, Frame, IntegrationServerApi, ServerExtension } from '@doop-design/integration-api/server'
+import type { Canvas, Frame, FramesCopied, IntegrationServerApi } from '@doop-design/integration-api/server'
 import type { Tables } from '../tables.ts'
 import { fittingTranslations, unitSources } from '../shared/compose.ts'
 import { exportedFile, exportedStrings, importedStrings, type ExchangeFormat } from '../shared/exchange.ts'
@@ -28,8 +28,9 @@ import type { Data } from './data.ts'
 /**
  * Every write the package makes, from its routes and its MCP tools alike. Each one writes its rows, reads the frames
  * it touched back into memory (`publish`), and then: retires the cached renders of the frames whose composition
- * changed (`bumpRender`), sends those frames composed again to the clients that cannot compose (`restyle`), and tells
- * the room the frames' new state (`broadcast`). Inside a request or a tool call the last two wait for its commit.
+ * changed (`bumpRender`, by the frame's id, the key Doop gives a render when `compose` names no `renderKeys`), sends
+ * those frames composed again to the clients that do not compose the package's part (`restyle`), and tells the room
+ * the frames' new state (`broadcast`). Inside a request or a tool call the last two wait for its commit.
  *
  * A refusal is a `Refusal`, with the HTTP status a route answers it with.
  */
@@ -67,12 +68,6 @@ export interface StringRefusal {
   status?: number
 }
 
-/** The render key of a frame: its translations and flips. */
-export const frameKey = (frameId: string) => `frame:${frameId}`
-
-/** What Doop tells `onFramesCopied`: new frames, each beside the frame it was made from, and why. */
-export type FramesCopied = Parameters<NonNullable<ServerExtension['onFramesCopied']>>[0]
-
 /** How long a deleted frame's rows are kept, for the editor's undo to bring the frame back with its translations. */
 export const KEEP_DELETED_MS = 24 * 60 * 60 * 1000
 
@@ -81,23 +76,34 @@ export type Service = ReturnType<typeof createService>
 export function createService(doop: IntegrationServerApi, t: Tables, data: Data) {
   const { and, eq, inArray, lt, ne, notInArray, or, sql } = doop.drizzle.orm
 
-  /** Read the frames back, tell everyone what changed, and answer their states. */
+  /**
+   * Read the frames back, tell everyone what changed, and answer their states. A frame's renders are retired and its
+   * clients restyled when what `apply` is handed for it changed, or when it was not in memory before: its renders
+   * from before it left (an image, a thumbnail) composed what it held then, which is not known here. `flipped` are
+   * the frames a change of languages can change besides those in memory and `frameIds`, retired without being read.
+   */
   async function publish(
     canvasId: string,
     frameIds: Iterable<string>,
-    options: { languages?: boolean } = {},
+    options: { languages?: boolean; flipped?: Iterable<string> } = {},
   ): Promise<Record<string, FrameState | null>> {
     const ids = [...new Set(frameIds)]
-    const before = new Map<string, unknown>()
+    /* what each frame composed with before, or undefined when it was not in memory */
+    const before = new Map<string, string | undefined>()
+    const composed = (frameId: string) => JSON.stringify(data.frameData(canvasId, frameId) ?? null)
     const onCanvas = (doop.getCanvas(canvasId)?.frames ?? []).map((frame) => frame.id)
-    /* a change of languages can change every frame's composition */
-    const watched = options.languages ? [...new Set([...ids, ...onCanvas.filter((id) => data.cached(id))])] : ids
-    for (const frameId of watched) before.set(frameId, JSON.stringify(data.frameData(canvasId, frameId) ?? null))
+    const held = (frameId: string) => data.cached(frameId)?.canvasId === canvasId
+    /* a change of languages can change every flipped frame's composition */
+    const watched = options.languages
+      ? [...new Set([...ids, ...onCanvas.filter(held), ...(options.flipped ?? [])])]
+      : ids
+    for (const frameId of watched) before.set(frameId, held(frameId) ? composed(frameId) : undefined)
     const states = await data.read(canvasId, ids, options.languages)
-    const changed = watched.filter(
-      (frameId) => JSON.stringify(data.frameData(canvasId, frameId) ?? null) !== before.get(frameId),
-    )
-    for (const frameId of changed) doop.bumpRender(canvasId, frameKey(frameId))
+    const changed = watched.filter((frameId) => {
+      const was = before.get(frameId)
+      return was === undefined || composed(frameId) !== was
+    })
+    for (const frameId of changed) doop.bumpRender(canvasId, frameId)
     if (changed.length) doop.restyle(canvasId, changed)
     const frames: Record<string, FrameState | null> = {}
     for (const frameId of ids) {
@@ -188,6 +194,11 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
         .insert(t.languages)
         .values({ canvasId, source, targets, updatedAt: Date.now() })
         .onConflictDoUpdate({ target: t.languages.canvasId, set: { source, targets, updatedAt: Date.now() } })
+      /* only a flipped frame composes anything, so these are every frame the change can show differently */
+      const flipped = await doop.db
+        .selectDistinct({ frameId: t.shown.frameId })
+        .from(t.shown)
+        .where(eq(t.shown.canvasId, canvasId))
       /* a flip to a language the canvas no longer has, or a frame flipped to its source, shows nothing */
       const dropped = await doop.db
         .delete(t.shown)
@@ -204,7 +215,7 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       await publish(
         canvasId,
         dropped.map((row) => row.frameId),
-        { languages: true },
+        { languages: true, flipped: flipped.map((row) => row.frameId) },
       )
       return { source, targets }
     },
@@ -474,7 +485,9 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       return this.setStrings(canvas, importedStrings(format, content), by)
     },
 
-    /** A frame was written: each unit's source as the frame now has it, and which ones it lost. */
+    /** A frame was written: each unit's source as the frame now has it, and which ones it lost. `frame` is the
+     *  version Doop tells of; without its HTML (not in memory when the notice was queued) the frame is read as it
+     *  is now, and a frame gone since is left to the notice of its deletion. */
     async frameWritten(canvasId: string, frame: Frame): Promise<void> {
       const cached = data.cached(frame.id)
       const known: Record<string, Pick<UnitState, 'sourceHtml' | 'sourceHash' | 'missing'>> = cached
@@ -486,7 +499,9 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       try {
         html = frame.html
       } catch {
-        html = (await doop.loadFrame(frame.id))?.html ?? ''
+        const now = await doop.loadFrame(frame.id)
+        if (!now) return
+        html = now.html
       }
       const sources = unitSources(html, ids)
       let changed = false
@@ -520,7 +535,6 @@ export function createService(doop: IntegrationServerApi, t: Tables, data: Data)
       if (changed) await publish(canvasId, [frame.id])
     },
 
-    /** A frame was deleted: its rows go. */
     /** A frame was deleted: its rows are kept a while (`KEEP_DELETED_MS`) for an undo that brings it back, and the
      *  room hears it holds nothing. Rows kept longer than that go. */
     async frameDeleted(canvasId: string, frameId: string): Promise<void> {

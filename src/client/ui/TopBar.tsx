@@ -7,10 +7,12 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  useCanEdit,
+  useCurrentPageId,
   type TopBarProps,
 } from '@doop-design/integration-api'
 import { flip } from '../edits.ts'
-import { openStrings, useCanEdit, useCanvasState, usePageId, usePageLanguage } from '../hooks.ts'
+import { openStrings, useCanvasState, usePageLanguage } from '../hooks.ts'
 import { useLanguageName, useT } from '../i18n.ts'
 import { ChevronGlyph, LanguagesGlyph } from './glyphs.tsx'
 
@@ -20,7 +22,7 @@ export function TopBar(_props: TopBarProps) {
   const name = useLanguageName()
   const languages = useCanvasState()?.languages ?? null
   const canEdit = useCanEdit()
-  const pageId = usePageId()
+  const pageId = useCurrentPageId()
   const shown = usePageLanguage(pageId)
   const current = shown === 'mixed' ? 'mixed' : (shown ?? languages?.source ?? null)
   const label = !languages ? t('translate') : current === 'mixed' ? t('mixed') : current!.toUpperCase()

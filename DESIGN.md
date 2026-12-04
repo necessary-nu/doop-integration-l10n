@@ -13,7 +13,8 @@ its real editor.
 ## Repo
 
 ```
-manifest.json          id l10n, name Localisation, 0.1.0, apiVersion 1 (its version must match package.json)
+manifest.json          id l10n, name Localisation, 0.1.0, apiVersion "0.17.0" (the build checks both: its version
+                       against package.json, its apiVersion against the @doop-design/integration-api installed)
 src/shared/            bundled into server.js and client.js
   compose.ts           apply, strip, editedUnits, unitSources, fitsElement, fittingTranslations
   leaves.ts            textLeaves: the bulk "make every text translatable" finder
@@ -48,9 +49,14 @@ tests/browser/         vitest + puppeteer-core: the package in Doop's real edito
 - Unit tests that load client code alias `@doop-design/integration-api` to a stub (`vitest.config.ts`): the packed
   package has declarations only, so a test `vi.mock`s what it uses.
 - Types come from `"@doop-design/integration-api": "file:../doop/integration-api/dist"`: run
-  `bun run pack:integration-api` in Doop, then `bun install` here, when Doop's API changes. Bun installs a `file:`
-  folder as symlinks, so `tsconfig.json` sets `preserveSymlinks`: without it TypeScript resolves the packed types'
-  `drizzle-orm` to Doop's own `node_modules`, a second copy whose classes this repo's tables do not match.
+  `bun run pack:integration-api` in Doop, then `rm -rf node_modules/@doop-design/integration-api && bun install`
+  here, when Doop's API changes (a plain `bun install` keeps the files it linked, and misses ones the pack added).
+  Bun installs a `file:` folder's files as symlinks, so `tsconfig.json` sets `preserveSymlinks`: without it
+  TypeScript resolves the packed types' `drizzle-orm` to Doop's own `node_modules`, a second copy whose classes this
+  repo's tables do not match.
+- The manifest's `apiVersion` is the Doop the package was built for, which is the version of the types installed:
+  `bun run build` reads it from `@doop-design/integration-api/package.json` and refuses a `manifest.json` naming
+  another. Doop loads the package as a caret range reads it (`^0.17.0`: 0.17.0 and later 0.17 releases).
 
 ## Model
 
@@ -78,22 +84,25 @@ tests/browser/         vitest + puppeteer-core: the package in Doop's real edito
   into a sentence does not make its translations outdated; a changed word does.
 - People are recorded by display name (as Doop's `updatedBy`), not account id, so nothing here names an account and
   there is no `onUserDeleted`.
-- **Deleted frames**: a deleted frame's rows stay a day (`KEEP_DELETED_MS`) with a row in `l10n_deleted`, for the
+- **Deleted frames**: a deleted frame's rows stay a day (`KEEP_DELETED_MS`) with a row in `l10n__deleted`, for the
   editor's undo to bring the frame back with them (`onFramesCopied`, `restore`); they are not the canvas's state
   meanwhile (no frame of the canvas has that id). Each deletion prunes what is older.
 
 ### Tables (`src/tables.ts`, `migrations/0000_l10n_tables.sql`)
 
-| table            | key                                    | columns                                                                          |
-| ---------------- | -------------------------------------- | -------------------------------------------------------------------------------- |
-| `l10n_languages` | `canvas_id`                            | `source`, `targets` (jsonb), `updated_at`                                        |
-| `l10n_units`     | `(frame_id, element_id)`               | `canvas_id`, `source_html`, `source_hash`, `missing`, `created_by`, `created_at` |
-| `l10n_strings`   | `(frame_id, element_id, language)`     | `canvas_id`, `html`, `html_hash`, `source_hash`, `updated_by`, `updated_at`      |
-| `l10n_shown`     | `(frame_id, element_id)` (`''`: frame) | `canvas_id`, `language`                                                          |
-| `l10n_deleted`   | `frame_id`                             | `canvas_id`, `deleted_at` (migration `0001_l10n_deleted_frames`)                 |
+| table             | key                                    | columns                                                                          |
+| ----------------- | -------------------------------------- | -------------------------------------------------------------------------------- |
+| `l10n__languages` | `canvas_id`                            | `source`, `targets` (jsonb), `updated_at`                                        |
+| `l10n__units`     | `(frame_id, element_id)`               | `canvas_id`, `source_html`, `source_hash`, `missing`, `created_by`, `created_at` |
+| `l10n__strings`   | `(frame_id, element_id, language)`     | `canvas_id`, `html`, `html_hash`, `source_hash`, `updated_by`, `updated_at`      |
+| `l10n__shown`     | `(frame_id, element_id)` (`''`: frame) | `canvas_id`, `language`                                                          |
+| `l10n__deleted`   | `frame_id`                             | `canvas_id`, `deleted_at`                                                        |
 
 Every row carries `canvas_id` (indexed): a canvas's rows go in one statement each and the room's `init` reads them
-in one query each. Times are milliseconds. Doop runs the migrations at boot under `drizzle.__integration_l10n`.
+in one query each. Times are milliseconds. Doop runs the migrations at boot under `drizzle.__integration_l10n`, and
+refuses a package whose migrations make or drop a table outside its prefix, `l10n__` (the id, then two
+underscores); the indexes take the prefix too, as they share the schema's names. The package had no release before
+the prefix, so its one migration makes the tables as they are.
 
 ## The compose / strip contract (`src/shared/compose.ts`)
 
@@ -134,7 +143,15 @@ is kept. A document without `data-l10n-lang` is returned as given without parsin
 Properties (tests/unit/compose.test.ts): `strip(apply(x)) === x`; `apply` is idempotent (it strips first); a
 missing translation leaves the source; nested units; a layer flip overrides the frame's, and can flip back to the
 source inside a flipped frame; a document without marks is unchanged by `strip`; quotes, `<`, `&`, scripts, `&nbsp;`,
-CRLF and hostile translations round-trip; an element worn twice is translated twice.
+CRLF and hostile translations round-trip; an element worn twice is translated twice; a composed document streamed in
+and cut anywhere comes out as the source.
+
+Doop strips an agent's stream as each chunk arrives, the chunk joined to what was stored before it, so `strip` is
+handed documents cut off part way. A marked element whose end tag the text does not hold and which runs to the end
+of the text (`unfinished`: parse5 reports no end tag and an end offset at the text's length) is the stream cut inside
+it, and is left as it is, marks and all, until a later chunk completes it; one the parser closed early ends before the
+text does and is stripped as usual. `strip` edits the string by source offsets and never serializes, so the tags a
+cut leaves open stay open for the next chunk.
 
 A translation whose markup would not stay inside its element (`<p>` in a `<p>`, a stray `</p>`) would make the
 composed document unrecoverable, so `apply` checks `strip(result) === source` and, when not, keeps the translations
@@ -147,30 +164,35 @@ source and hash from a frame. `textLeaves(html)` finds the bulk candidates (belo
 ## Server (`src/server.ts`)
 
 - `compose.frameData(canvasId, frameId)`: synchronous, from memory (`src/server/data.ts`); undefined unless a flip
-  on the frame shows another language than the source (`composeDataOf`), so Doop skips `apply`.
-  `compose.renderKeys(frame)` is `frame:<frameId>`.
+  on the frame shows another language than the source (`composeDataOf`), so Doop skips `apply`. No
+  `compose.renderKeys`: a frame's render reads that frame's rows alone, which is Doop's default key, the frame's id.
 - `loadPages(canvasId, pageIds, frameIds)` reads the rows of the frames on those pages (and `frameIds`) not in memory
   yet, plus the canvas's languages, and waits for a read already on its way; it answers at once when it holds them.
   `evictPages` forgets those frames, and the canvas's languages once none is left. Overlapping reads of one frame are
   numbered: only the newest-started lands.
 - `htmlFreeCanvasRoutes`: `GET /` and `GET /export` read no frame HTML (the rows, and frames' names), so Doop does
   not read every page of the canvas for them. The writing routes compare translations with the frame.
-- `onFramesCopied` (`service.framesCopied`), told before `onFrameWritten` of the new frames and queued under each of
-  them (after whatever its source has queued), so that write sees the rows: element ids survive every copy, so a
+- Notices (`onFramesCopied`, `onFrameWritten`, `onCanvasDeleted`) come from Doop one at a time, in commit order, each
+  once what it tells of is stored and the one before it has settled, so the package keeps no queue of its own.
+- `onFramesCopied` (`service.framesCopied`), told before `onFrameWritten` of the new frames, so that write sees the
+  rows: element ids survive every copy, so a
   unit, its strings and the flips follow as `(to.frameId, elementId)`. `restore` (the editor's undo of a deletion,
   or redo of a creation) moves the deleted frame's rows; `page`, `canvas` and `frame` (⌘D, a paste) copy them as
   attributed; `community` copies them too (the translations are part of the published design, and its renders show
   them) attributed to the copy's author, as Doop attributes the copied canvas's tokens. A canvas with no languages
   takes the source's; a copied flip to a language the destination lacks is dropped.
 - Every write (`src/server/service.ts`, shared by routes and MCP) writes its rows, then `publish`: reads the frames
-  back into memory, `doop.bumpRender(canvasId, 'frame:<id>')` and `doop.restyle(canvasId, ids)` for the frames whose
-  `ComposeData` changed (a languages change watches every frame in memory), and `doop.broadcast` the new state
-  (after the request's commit).
-- `onFrameWritten`, in order per frame: a written frame's units are compared with the frame's HTML; units whose
-  source moved get their new `sourceHtml`/`sourceHash` (their strings now read outdated), units whose element is gone
-  are marked `missing`, and only then is the frame published. A deleted frame's rows are kept (Model, Deleted
-  frames), and the room is told `{ [frameId]: null }`.
-- Translations are refused (422 on the route, a reason in an import or `set_translation`) when they add a base64
+  back into memory, `doop.bumpRender(canvasId, frameId)` and `doop.restyle(canvasId, ids)` for the frames whose
+  `ComposeData` changed, and `doop.broadcast` the new state (after the request's commit). A frame that was not in
+  memory before counts as changed: its renders from before it left (an image, a thumbnail) composed what it held
+  then. A languages change can change every flipped frame, so it also retires every frame with a flip, in memory or
+  not (those not in memory are not read in for it).
+- `onFrameWritten`: a written frame's units are compared with the frame's HTML (the notice's copy of that version,
+  else the frame as it is now; a frame gone since is left to its deletion's notice); units whose source moved get
+  their new `sourceHtml`/`sourceHash` (their strings now read outdated), units whose element is gone are marked
+  `missing`, and only then is the frame published. A deleted frame's rows are kept (Model, Deleted frames), and the
+  room is told `{ [frameId]: null }`.
+- Translations are refused (422 on the route, a reason in an import or `l10n_set_translation`) when they add a base64
   `data:` URI or a block of 4,096 or more base64 characters the unit's source does not hold, as Doop refuses them in
   the frame HTML agents write: files go in by URL.
 - `onCanvasDeleted`: every row of the canvas goes.
@@ -222,19 +244,20 @@ null } }` replaces each named frame's state whole (null removes it). Every write
 
 ### MCP tools (`src/server/mcp.ts`)
 
-All `openWorldHint: false`; refusals come back as tool errors; attribution is `actorFrom(agent_name).name`.
+All `openWorldHint: false`; refusals come back as tool errors; attribution is `actorFrom(agent_name).name`. Each
+name starts with the package's id and an underscore, as Doop asks of a package's tools.
 
-| tool                | does                                                                                                                       | readOnly | destructive | idempotent |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------- | ----------- | ---------- |
-| `get_translations`  | languages; per frame its flips and units with source, translations, `missing` languages (`frame_id`, `language` narrow it) | yes      | no          | yes        |
-| `set_languages`     | the whole language list (a removed target resets what showed it)                                                           | no       | yes         | yes        |
-| `make_translatable` | `all_text: true` or `element_ids` on one frame                                                                             | no       | no          | yes        |
-| `set_translation`   | one language, up to 500 `{ frame_id, element_id, html }`, replacing                                                        | no       | yes         | yes        |
-| `show_language`     | flip a `page_id`, a `frame_id`, or a `frame_id` + `element_id`; null = source                                              | no       | no          | yes        |
+| tool                     | does                                                                                                                       | readOnly | destructive | idempotent |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------- | -------- | ----------- | ---------- |
+| `l10n_get_translations`  | languages; per frame its flips and units with source, translations, `missing` languages (`frame_id`, `language` narrow it) | yes      | no          | yes        |
+| `l10n_set_languages`     | the whole language list (a removed target resets what showed it)                                                           | no       | yes         | yes        |
+| `l10n_make_translatable` | `all_text: true` or `element_ids` on one frame                                                                             | no       | no          | yes        |
+| `l10n_set_translation`   | one language, up to 500 `{ frame_id, element_id, html }`, replacing                                                        | no       | yes         | yes        |
+| `l10n_show_language`     | flip a `page_id`, a `frame_id`, or a `frame_id` + `element_id`; null = source                                              | no       | no          | yes        |
 
 `mcpGuideLines` adds one bullet to the agent guide. Agents read frames as their source (`get_frame`), never the
 translation. The built-in Doop Agent has the same tools in its runs (`canvas_id` optional there, its own canvas when
-left out; the guide lines in its `# Integration tools` system block), and `set_translation` and `show_language` count
+left out; the guide lines in its `# Integration tools` system block), and `l10n_set_translation` and `l10n_show_language` count
 as its delivered work: `tests/e2e/agent.test.ts` runs a card through it against a stand-in for the Anthropic API.
 
 ### Exchange (`src/shared/exchange.ts`)
@@ -253,7 +276,7 @@ resname=frameName>` per frame, `<trans-unit id="frameId/elementId">` with `<sour
 
 ### Making text translatable in bulk: possible
 
-`POST /units/text` and `make_translatable all_text`: `textLeaves` walks the frame's source from `<body>` and takes
+`POST /units/text` and `l10n_make_translatable all_text`: `textLeaves` walks the frame's source from `<body>` and takes
 the outermost elements that hold text themselves and contain only inline formatting (`a`, `b`, `em`, `span`, `code`,
 `br`, … but not `img`, `svg`, controls), skipping `script`/`style`/`svg`/`template`/… and component instances
 (`data-doop-instance`, whose text is their props). A leaf already wearing a `data-doop-id` is used as it is;
@@ -266,28 +289,41 @@ after it; one selector alone goes through `doop.ensureElementId`. Not found: loo
 
 ## What the client does
 
-`src/client.tsx` is the `ClientIntegration`. Writes are for people who can edit (`canEditOpenCanvas`); a reader sees
-the languages and what the page shows, and the controls that would change it are off or absent.
+`src/client.tsx` is the `ClientIntegration`, named `() => tr('name')` so its name follows the interface language.
+Writes are for people who can edit (`useCanEdit`, `canEdit`); a reader sees the languages and what the page shows,
+and the controls that would change it are off or absent. The open canvas is read through the client API's hooks and
+getters (`useCurrentPageId`, `useFrames`, `useFrame`, `getOpenCanvas`, `getFrames`, `getCurrentPageId`), never the
+editor's store.
 
 - **Room store** (`src/client/store.ts`): `onRoomData`/`onRoomMessage` feed it; `compose.frameData` answers the same
   object while a frame's state and the languages are the same objects. Every route's answer is applied to it at once
   (`src/client/api.ts`), as the room message that follows says it, so a frame shows a change without waiting for
-  the broadcast and the edit capture sees what was stored. `recompose(frameId)` hands a frame a new data object.
+  the broadcast and the edit capture sees what was stored. `keep(frameId, elementId, language, html, hash)` lays a
+  person's edit of a translation over the frame's `frameData` until it is let go.
 - **Edit capture** (`captureEdits` in `src/client/edits.ts`, called by `compose.strip` before the shared `strip`):
   while a frame shows a language, the runtime sends back a person's edit of a translated element still marked; each
   edited unit (`editedUnits`) is `PUT /strings` as that language's string. `strip` runs more than once per save, so
   an edit whose content is the stored string or on its way there is not sent again; saves of one string queue one
-  behind another. Each landed save is a `recordIntegration` step whose undo writes back the previous string and redo
-  the new one, named as a run by `coalesce: { integration: 'l10n', key: '<frame>/<element>/<language>' }`, so Doop
-  makes a typing run one step, undone back to before it. A refused save (inline data, markup that does not fit) is a
-  toast, and the frame is composed again with the stored string. Then `strip` puts the source back, keeping any
-  attribute it did not add; with nothing else changed, the stripped document is the stored source and Doop saves no
-  frame (no version, the sign-off stands).
-- **Undo**: every write the controls make is one `recordIntegration` step: a string set or cleared, a flip (a page's
-  restores each frame's flip and its layers'), a unit made or removed (removing puts its strings back on undo), the
-  languages.
+  behind another. Before `strip` returns, the edit is kept in the room store (`keep`): Doop compares the runtime's
+  document with the stored one composed as soon as `strip` returns, and posts the stored one back in where they
+  differ, so an edit kept only once its save landed would show the old string for the length of the save. The edit
+  is let go of once its save has landed (the store then holds it) or been refused. Each save begins a step
+  (`beginIntegrationEdit`) and files it once it has landed: its undo writes
+  back the previous string and its redo the new one, named as a run by
+  `coalesce: { integration: 'l10n', key: '<frame>/<element>/<language>' }`, so Doop makes a typing run one step,
+  undone back to before it. A refused save (inline data, markup that does not fit) is a toast, and letting the edit
+  go composes the frame again with the stored string (a later edit of the same string, still kept, stands). Then
+  `strip` puts the source back, keeping any attribute it did not add;
+  with nothing else changed, the stripped document is the stored source and Doop saves no frame (no version, the
+  sign-off stands).
+- **Undo**: every write the controls make is one step, begun with `beginIntegrationEdit()` before the write and
+  filed once it has landed (so it goes into the history of the canvas it began on, or nowhere): a string set or
+  cleared, a flip (a page's restores each frame's flip and its layers'), a unit made or removed (removing puts its
+  strings back on undo), the languages. Undo and redo find each frame by `current(frameId)`, since undoing a frame's
+  deletion brings it back under a new id (and its rows with it, `restore`).
 - **Canvas bar** (`topBar`, `ui/TopBar.tsx`): the language the page in view shows (`EN`, `DE`, Mixed, Translate before
-  languages are set); its menu flips the page to the source or a target and opens the Strings tab.
+  languages are set); its menu flips the page to the source or a target and opens the Strings tab
+  (`openLayersTab('l10n', 'strings')`).
 - **Menus** (`ui/menus.tsx`): page and frame menus "Show in ▸" (frames: each in the selection); the frame menu "Make
   all text translatable" (`POST /units/text` per frame, one undo step); the element menu "Make translatable" (by the
   element's id when it wears one, else its selector), and on a unit "Show this layer in ▸" (as the frame, the source,
@@ -305,7 +341,9 @@ the languages and what the page shows, and the controls that would change it are
   with a translation missing (ring) or outdated (filled).
 - **Markers** (`ui/markers.tsx`): on a frame showing a language, a chip on each unit whose translation overflows its
   box (`measureOverflow`, asked when the frame's units shown or its size change, and each time its runtime shows a
-  new document, `onFrameShown`), is outdated, or is missing.
+  new document or the shown one finishes loading a font, image or stylesheet, `onFrameShown`), is outdated, or is
+  missing. A chip's `title` is `IntegrationText`, a function answering the words the hook read in the language in
+  use.
 - **⌘K**: "Show page in next language" (`l10n:next-language`, View menu, no chord).
 - **Words**: English and Portuguese, following `useLanguage()`; language names from `Intl.DisplayNames`.
 - **Look**: Doop's primitives (`Button`, `IconButton`, `Input`, `Textarea`, `Select`, menus, `PropertySection`,
@@ -313,14 +351,11 @@ the languages and what the page shows, and the controls that would change it are
 
 ## Platform gaps and limitations
 
-- **Overflow after a font or image loads**: `onFrameShown` says when a document is shown, not when its fonts,
-  images or stylesheets finish loading (the runtime's `doop:frame-updated`, which the editor's own measurements
-  follow), so a translation that only overflows in a late-loading face is marked at the next document or resize.
 - **Copies Doop does not report**: a layer copied (⌘D on a layer, a pasted element) gets new ids and no strings; a
   frame brought back by undo after a Doop restart, or past its ledger of 10,000 deletions, is a new frame. A deleted
   frame's rows are pruned a day after the deletion, by a later deletion.
 - **Package canvas routes that write** still read the whole canvas, as they compare translations with frames.
-- **Large canvases**: v1 sends every string of the canvas in the room's `init`; `useMarkers` finds its frame in the
-  store's list once per store change, per frame on screen.
+- **Large canvases**: v1 sends every string of the canvas in the room's `init`; `useMarkers` reads its frame's size
+  through `useFrame`, which finds the frame in the editor's list once per store change, per frame on screen.
 - A person's edit of a translation made by a client that cannot compose is lost (spec: such a client gets the
   composed document and Doop strips what it sends back).

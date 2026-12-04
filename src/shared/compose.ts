@@ -189,9 +189,18 @@ function unmarked(html: string, element: Element): { start: number; end: number;
   return { start: startTag.startOffset, end: content.end, text: open + source }
 }
 
+/** A marked element whose end tag the text does not hold, running to its end: an agent's stream cut off inside it,
+ *  which a later chunk finishes. Doop strips each chunk joined to what came before it, so `strip` leaves such an
+ *  element as it is, marks and all, until its end has arrived. One the parser closed early, ending before the text
+ *  does, is not one: its end is not coming. */
+function unfinished(html: string, element: Element): boolean {
+  const location = element.sourceCodeLocation
+  return location?.endTag === undefined && location?.endOffset === html.length
+}
+
 function stripMarks(html: string): string {
   if (!html.includes(LANG)) return html
-  const elements = marked(parseDocument(html))
+  const elements = marked(parseDocument(html)).filter((element) => !unfinished(html, element))
   let source = html
   for (const element of elements.sort((a, b) => startOf(b) - startOf(a))) {
     const edit = unmarked(html, element)
@@ -201,7 +210,8 @@ function stripMarks(html: string): string {
 }
 
 /** The document without anything `apply` added: pure, idempotent, and a document without marks comes back as it
- *  is. A person's edit of a translation inside it is dropped; the browser finds those first (`editedUnits`). */
+ *  is. A person's edit of a translation inside it is dropped; the browser finds those first (`editedUnits`). A
+ *  document cut off inside a translated element keeps that element as it is (`unfinished`). */
 export function strip(html: string, _frameId?: string): string {
   return stripMarks(html)
 }

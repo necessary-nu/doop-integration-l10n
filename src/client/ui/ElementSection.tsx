@@ -1,6 +1,6 @@
-import { Button, IconButton, PropertySection, type ElementSectionProps } from '@doop-design/integration-api'
+import { Button, IconButton, PropertySection, useCanEdit, type ElementSectionProps } from '@doop-design/integration-api'
 import { makeTranslatable, stopTranslating } from '../edits.ts'
-import { useCanEdit, useCanvasState } from '../hooks.ts'
+import { useCanvasState } from '../hooks.ts'
 import { useT } from '../i18n.ts'
 import { plainText } from '../status.ts'
 import { TranslationField } from './fields.tsx'

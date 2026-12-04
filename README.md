@@ -16,8 +16,8 @@ What it adds to Doop:
 - **Layers panel:** a Strings tab, with source and target languages and JSON and XLIFF 1.2 import and export.
 - **Layers badges and frame markers:** for missing, outdated and overflowing translations.
 - **⌘K:** "Show page in next language".
-- **MCP tools** for agents, the built-in Doop Agent included: `get_translations`, `set_languages`,
-  `make_translatable`, `set_translation` and `show_language`.
+- **MCP tools** for agents, the built-in Doop Agent included: `l10n_get_translations`, `l10n_set_languages`,
+  `l10n_make_translatable`, `l10n_set_translation` and `l10n_show_language`.
 
 The design as built is in [DESIGN.md](DESIGN.md).
 
@@ -25,8 +25,9 @@ The design as built is in [DESIGN.md](DESIGN.md).
 
 This package needs a Doop server with integration packages:
 [doop-design/doop#782](https://github.com/doop-design/doop/pull/782), branch
-[`feat/integration-packages`](https://github.com/necessary-nu/doop/tree/feat/integration-packages). The package
-manifest uses `apiVersion` 1.
+[`feat/integration-packages`](https://github.com/necessary-nu/doop/tree/feat/integration-packages). It is built
+against the types of Doop 0.17.0, so its manifest's `apiVersion` is `"0.17.0"`, and Doop loads it from 0.17.0 up to
+the last 0.17 release (a caret range, `^0.17.0`: while Doop is 0.x, a new minor is a breaking change).
 
 ## Install
 
@@ -42,10 +43,14 @@ checkout beside this repo:
 ```sh
 git -C ../doop switch feat/integration-packages
 (cd ../doop && bun install && bun run pack:integration-api)
-bun install
+rm -rf node_modules/@doop-design/integration-api && bun install
 bun run build        # writes dist/l10n
 bun run typecheck
 ```
+
+Bun links the packed folder's files one by one, so a re-pack that adds a file is picked up only by installing the
+folder afresh, as above. The build reads the version of the types installed and refuses a `manifest.json` whose
+`apiVersion` is another: the manifest names the Doop the package was built for.
 
 ## Tests
 
